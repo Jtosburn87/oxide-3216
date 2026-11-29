@@ -262,7 +262,8 @@ Pitcher...). Click an empty slot for the list, click a full one for the plugin's
 plugin plays in place of the tape on that track, before the tape's own character; a track taking its input,
 a bypassed slot, winding and scrubbing play the plain tape. Alt + click removes a plugin. Drag a plugin onto
 another slot to put the same plugin there as well: it starts fresh on that track, because edits belong to the
-audio they were made on. Right-click: Bypass, Replace, Remove. Edits are saved in the session folder ("ARA
+audio they were made on. All the tracks on one plugin show up together in its window, as in a DAW,
+named after the console channel each one plays into. Right-click: Bypass, Replace, Remove. Edits are saved in the session folder ("ARA
 Track 01.bin"). Export From Tape takes the plain tape; Bounce Song and mix export include the plugins.
 The first time you open the list, Oxide asks your plugins which of them offer ARA (once, a minute or two).
 

@@ -3138,6 +3138,9 @@ namespace
         check (! renderAt (0), "bypassed: the plain tape");
         e.ara.setBypassed (3, false);
         check (! e.ara.render (5, 0, rendered.data(), 512), "an empty slot: the plain tape");
+        std::fill (rendered.begin(), rendered.end(), 1.0f);
+        check (e.ara.render (3, 12000, rendered.data(), 512, false), "stopped, the plugin still runs");
+        check (juce::FloatVectorOperations::findMaximum (rendered.data(), 512) == 0.0f, "and plays nothing off the tape");
 
         // Recording over the track: the plugin hears about the longer tape.
         std::vector<float> more (48000, 0.1f);
@@ -3178,9 +3181,33 @@ namespace
         check (e.ara.isLoaded (3), "the plugin is back");
 
         // Duplicate: the same plugin on another track reads that track; remove leaves the file behind no more.
+        std::vector<float> other (48000);
+        for (size_t i = 0; i < other.size(); ++i)
+            other[i] = 0.2f * (float) std::sin (2.0 * juce::MathConstants<double>::pi * 550.0 * (double) i / 48000.0);
+        e.tape.writeTrack (7, 0, other.data(), (int) other.size());
         loadOn (7);
         check (e.ara.isLoaded (7), "duplicated");
+        check (e.ara.numDocuments() == 1, "one document for every track on a plugin");
+        check (e.ara.getTrackName (7) == "Tape track 8", "with no name, the tape track's");
+        e.ara.trackName = [] (int t) { return t == 7 ? juce::String ("Lead Vox") : juce::String(); };
+        e.ara.tick();
+        check (e.ara.getTrackName (7) == "Lead Vox", "the channel's name reaches the plugin");
+        e.ara.trackName = nullptr;
         check (e.ara.getDescription (7).name == e.ara.getDescription (3).name, "the same plugin");
+        {
+            std::vector<float> seven (24000);
+            float bad = 1.0f;
+            for (int i = 0; i < 200 && bad > 1.0e-4f; ++i)
+            {
+                e.ara.tick();
+                juce::MessageManager::getInstance()->runDispatchLoopUntil (50);
+                e.ara.render (7, 0, seven.data(), (int) seven.size());
+                bad = 0.0f;
+                for (size_t k = 0; k < seven.size(); ++k)
+                    bad = juce::jmax (bad, std::abs (seven[k] - other[k]));
+            }
+            check (bad <= 1.0e-4f, "the second track in the document plays its own audio");
+        }
         e.ara.clear (3);
         e.ara.save (folder);
         check (! folder.getChildFile ("ARA Track 04.bin").exists(), "a removed slot leaves no file");

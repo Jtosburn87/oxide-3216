@@ -196,8 +196,10 @@ public:
     struct PlaybackSource
     {
         virtual ~PlaybackSource() = default;
-        /** Audio thread: what plays from this tape position, into dest. False: nothing, the tape plays as it is. */
-        virtual bool render (int track, juce::int64 position, float* dest, int numSamples) noexcept = 0;
+        /** Audio thread: what plays from this tape position, into dest. False: nothing, the tape plays as it is.
+            Called with rolling false while the tape stands, as a DAW runs its plugins when stopped: they need to see
+            the transport stop, and can make sound of their own (a preview). */
+        virtual bool render (int track, juce::int64 position, float* dest, int numSamples, bool rolling) noexcept = 0;
     };
     void setPlaybackSource (PlaybackSource* s) noexcept { playbackSource.store (s); }
 

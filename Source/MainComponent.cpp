@@ -116,6 +116,15 @@ MainComponent::MainComponent (AudioEngine& e, PluginManager& pm, SessionControll
     forEachChain ([this] (InsertChain& c) { c.beforeDelete = [this] (juce::AudioProcessor* p) { pluginWindows.close (p); }; });
     engine.midi.beforeDelete = [this] (juce::AudioProcessor* p) { pluginWindows.close (p); };
     engine.ara.beforeDelete = [this] (juce::AudioProcessor* p) { pluginWindows.close (p); };
+    engine.ara.trackName = [this] (int track)
+    {
+        const auto feed = TapeLanes::feedOf (engine, track);
+        return feed.strip != nullptr ? feed.strip->name : juce::String();
+    };
+    pluginWindows.onUnusedKey = [this] (const juce::KeyPress& k)
+    {
+        return juce::Component::getCurrentlyModalComponent() == nullptr && commands.getKeyMappings()->keyPressed (k, this);
+    };
     engine.automation.isMouseHeld = [] { return juce::Desktop::getInstance().getMainMouseSource().isDragging(); };
 
     zoomLabel.setText ("Zoom", juce::dontSendNotification);
@@ -202,6 +211,8 @@ MainComponent::~MainComponent()
     forEachChain ([] (InsertChain& c) { c.beforeDelete = nullptr; c.onChange = nullptr; });
     engine.midi.beforeDelete = nullptr;
     engine.ara.beforeDelete = nullptr;
+    engine.ara.trackName = nullptr;
+    pluginWindows.onUnusedKey = nullptr;
     engine.automation.isMouseHeld = nullptr;
     pluginWindows.closeAll();
     if (pluginListWindow != nullptr)

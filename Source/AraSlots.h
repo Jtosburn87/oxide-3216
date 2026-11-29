@@ -11,8 +11,9 @@
 
 /** The Tape Machine window's ARA slots: one ARA plugin (Melodyne, Pitcher...) on each tape track.
 
-    A slot is its own small ARA document: the track's whole recording is the audio source, one playback region lays
-    it on the tape at the same place, so the plugin reads the tape in its own time and is free to edit it. On playback
+    Every track using a plugin is in that plugin's one ARA document, as in a DAW project, so its editor lists them all.
+    A track's whole recording is an audio source, and one playback region lays it on the tape at the same place, so the
+    plugin reads the tape in its own time and is free to edit it. Each slot has its own instance, playing its track. On playback
     it replaces what comes off the tape, before the tape's own character (hiss, wow and flutter, the EQ): TapeMachine
     asks render() for each block. A track taking its input, a bypassed slot, and winding or scrubbing play the plain tape.
 
@@ -56,6 +57,15 @@ public:
     /** Offline export: tells the plugins to wait for their analysis instead of keeping up. */
     void setNonRealtime (bool);
 
+    /** The name a track goes by in the plugin (the console channel it plays into); empty: "Tape track N". Followed on
+        the timer, so renaming or re-patching shows up in an open plugin. */
+    std::function<juce::String (int track)> trackName;
+    /** The name the plugin was last given. */
+    juce::String getTrackName (int track) const;
+
+    /** How many plugins have a document open. */
+    int numDocuments() const noexcept { return (int) documents.size(); }
+
     /** Called just before a plugin is deleted (so its editor window can close first). */
     std::function<void (juce::AudioProcessor*)> beforeDelete;
 
@@ -73,10 +83,11 @@ public:
     void tick();
 
     /** Audio thread (TapeMachine::PlaybackSource). */
-    bool render (int track, juce::int64 position, float* dest, int numSamples) noexcept override;
+    bool render (int track, juce::int64 position, float* dest, int numSamples, bool rolling = true) noexcept override;
 
 private:
     struct Host;
+    struct Document;
     struct Slot
     {
         juce::SpinLock lock;
@@ -90,11 +101,7 @@ private:
     int blockSize = 512;
     std::atomic<std::uint32_t> revision { 0 };
     juce::File savedTo;
-    std::map<juce::String, std::weak_ptr<juce::AudioPluginInstance>> keepers;   // see Host::keeper
-    /** Removed plugins whose documents are still to go: see Host::closeDocument. tick does that, and closingCount()
-        says how many are on their way out. */
-    struct Retiring { std::unique_ptr<Host> host; double since; };
-    std::vector<Retiring> retiring;
+    std::map<juce::String, std::shared_ptr<Document>> documents;   // by plugin; one with no tracks left is on its way out
     static constexpr double documentDelayMs = 300.0, quitWaitMs = 5000.0;
     void finishRetiring();
     std::shared_ptr<std::atomic<int>> closingCountPtr = std::make_shared<std::atomic<int>> (0);
@@ -104,6 +111,7 @@ private:
     void finishLoad (int track, std::unique_ptr<Host>, const juce::MemoryBlock& state, const juce::MemoryBlock& archive,
                      const std::function<void (const juce::String&)>& done);
     void updateModel (int track);
+    juce::String nameFor (int track) const;
     void prepareAll();
     void changed (int track) noexcept;
     void timerCallback() override { tick(); }

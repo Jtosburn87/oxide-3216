@@ -17,6 +17,10 @@ public:
     void close (juce::AudioProcessor*);
     void closeAll() { windows.clear(); stopTimer(); }
 
+    /** A key the plugin in a window did not use (it hands those back): true if the app took it. So Oxide's shortcuts
+        work over a plugin, and the plugin's own commands still come first. */
+    std::function<bool (const juce::KeyPress&)> onUnusedKey;
+
 private:
     class Window : public juce::DocumentWindow
     {
@@ -24,6 +28,7 @@ private:
         Window (PluginWindows&, juce::AudioProcessor&, const juce::String& title);
         ~Window() override;
         void closeButtonPressed() override { owner.close (&processor); }
+        bool keyPressed (const juce::KeyPress& k) override { return owner.onUnusedKey != nullptr && owner.onUnusedKey (k); }
 
         PluginWindows& owner;
         juce::AudioProcessor& processor;

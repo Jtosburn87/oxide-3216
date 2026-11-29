@@ -35,21 +35,28 @@ namespace
 {
     namespace HostModel = juce::ARAHostModel;
 
+    // A document holds every track using its plugin, so the host refs say which track an object belongs to.
+    template <typename Ref> Ref refFor (int track) noexcept { return reinterpret_cast<Ref> ((juce::pointer_sized_int) (track + 1)); }
+    template <typename Ref> int trackOf (Ref ref) noexcept  { return (int) reinterpret_cast<juce::pointer_sized_int> (ref) - 1; }
+
+    using AnalysingFlags = std::array<std::atomic<bool>, AraSlots::numSlots>;
+
     /** The tape, as the plugin's audio reader sees it. Plugins read from their own threads. */
     class AudioAccess final : public ARA::Host::AudioAccessControllerInterface
     {
     public:
-        AudioAccess (TapeMachine& t, int tr, std::shared_ptr<std::atomic<bool>> a) : tape (t), track (tr), alive (std::move (a)) {}
+        AudioAccess (TapeMachine& t, std::shared_ptr<std::atomic<bool>> a) : tape (t), alive (std::move (a)) {}
 
-        ARA::ARAAudioReaderHostRef createAudioReaderForSource (ARA::ARAAudioSourceHostRef, bool use64) noexcept override
+        ARA::ARAAudioReaderHostRef createAudioReaderForSource (ARA::ARAAudioSourceHostRef source, bool use64) noexcept override
         {
-            // 32-bit samples only (the source says so). Readers keep no state: the ref only has to be non-null.
-            return use64 ? nullptr : reinterpret_cast<ARA::ARAAudioReaderHostRef> (this);
+            // 32-bit samples only (the source says so). Readers keep no state but their track.
+            return use64 ? nullptr : refFor<ARA::ARAAudioReaderHostRef> (trackOf (source));
         }
-        bool readAudioSamples (ARA::ARAAudioReaderHostRef, ARA::ARASamplePosition pos, ARA::ARASampleCount num, void* const* buffers) noexcept override
+        bool readAudioSamples (ARA::ARAAudioReaderHostRef reader, ARA::ARASamplePosition pos, ARA::ARASampleCount num, void* const* buffers) noexcept override
         {
             if (! alive->load())
                 return false;   // quitting, and a document that was left behind (AraSlots::~AraSlots)
+            const int track = trackOf (reader);
             auto* dest = static_cast<float*> (buffers[0]);
             const juce::ScopedLock sl (tape.getStorageLock());
             for (ARA::ARASampleCount done = 0; done < num;)
@@ -64,7 +71,6 @@ namespace
 
     private:
         TapeMachine& tape;
-        const int track;
         std::shared_ptr<std::atomic<bool>> alive;
     };
 
@@ -106,19 +112,25 @@ namespace
     class ModelUpdates final : public ARA::Host::ModelUpdateControllerInterface
     {
     public:
-        ModelUpdates (AraSlots& o, int t, std::shared_ptr<std::atomic<bool>> a) : owner (o), track (t), analysing (std::move (a)) {}
-        void notifyAudioSourceAnalysisProgress (ARA::ARAAudioSourceHostRef, ARA::ARAAnalysisProgressState state, float) noexcept override
+        ModelUpdates (AraSlots& o, std::shared_ptr<AnalysingFlags> a) : owner (o), analysing (std::move (a)) {}
+        void notifyAudioSourceAnalysisProgress (ARA::ARAAudioSourceHostRef source, ARA::ARAAnalysisProgressState state, float) noexcept override
         {
-            analysing->store (state != ARA::kARAAnalysisProgressCompleted);
+            if (juce::isPositiveAndBelow (trackOf (source), AraSlots::numSlots))
+                (*analysing)[(size_t) trackOf (source)].store (state != ARA::kARAAnalysisProgressCompleted);
         }
-        void notifyAudioSourceContentChanged (ARA::ARAAudioSourceHostRef, const ARA::ARAContentTimeRange*, ARA::ContentUpdateScopes) noexcept override { AraSlotsChange::notify (owner, track); }
-        void notifyAudioModificationContentChanged (ARA::ARAAudioModificationHostRef, const ARA::ARAContentTimeRange*, ARA::ContentUpdateScopes) noexcept override { AraSlotsChange::notify (owner, track); }
-        void notifyPlaybackRegionContentChanged (ARA::ARAPlaybackRegionHostRef, const ARA::ARAContentTimeRange*, ARA::ContentUpdateScopes) noexcept override { AraSlotsChange::notify (owner, track); }
+        void notifyAudioSourceContentChanged (ARA::ARAAudioSourceHostRef r, const ARA::ARAContentTimeRange*, ARA::ContentUpdateScopes) noexcept override       { edited (trackOf (r)); }
+        void notifyAudioModificationContentChanged (ARA::ARAAudioModificationHostRef r, const ARA::ARAContentTimeRange*, ARA::ContentUpdateScopes) noexcept override { edited (trackOf (r)); }
+        void notifyPlaybackRegionContentChanged (ARA::ARAPlaybackRegionHostRef r, const ARA::ARAContentTimeRange*, ARA::ContentUpdateScopes) noexcept override  { edited (trackOf (r)); }
 
     private:
         AraSlots& owner;
-        const int track;
-        std::shared_ptr<std::atomic<bool>> analysing;
+        std::shared_ptr<AnalysingFlags> analysing;
+
+        void edited (int track) noexcept
+        {
+            if (juce::isPositiveAndBelow (track, AraSlots::numSlots))
+                AraSlotsChange::notify (owner, track);
+        }
     };
 
     /** The plugin's own transport buttons work the tape. */
@@ -162,12 +174,13 @@ namespace
     {
         juce::int64 pos = 0;
         double sampleRate = 48000.0;
+        bool rolling = false;
         juce::Optional<PositionInfo> getPosition() const override
         {
             PositionInfo p;
             p.setTimeInSamples (pos);
             p.setTimeInSeconds ((double) pos / sampleRate);
-            p.setIsPlaying (true);
+            p.setIsPlaying (rolling);
             return p;
         }
     };
@@ -217,18 +230,52 @@ namespace
     }
 }
 
-struct AraSlots::Host
+/** One plugin's ARA document: every tape track using that plugin is in it, as in a DAW project, so its editor shows them
+    all. Each slot's instance plays its own track. */
+struct AraSlots::Document
 {
-    /** Goes last. The plugin's document has to outlive its instance, but the plugin's code goes when its last instance
-        does (JUCE unloads it, whatever ARA objects are left): one idle instance of each plugin in use stays until
-        then. */
+    /** Goes last. The document has to outlive the instances, but the plugin's code goes when its last instance does
+        (JUCE unloads it, whatever ARA objects are left): one idle instance stays until then. */
     std::shared_ptr<juce::AudioPluginInstance> keeper;
 
-    std::unique_ptr<juce::AudioPluginInstance> instance;
-    juce::PluginDescription description;
     juce::ARAFactoryWrapper factory;
     std::unique_ptr<juce::ARAHostDocumentController> document;
     std::unique_ptr<HostModel::MusicalContext> context;
+    /** The plugin says it is reading or analysing a track. */
+    std::shared_ptr<AnalysingFlags> analysing = std::make_shared<AnalysingFlags>();
+    int tracks = 0;
+    double emptySince = 0.0;
+
+    bool isAnalysing() const noexcept
+    {
+        for (auto& a : *analysing)
+            if (a.load())
+                return true;
+        return false;
+    }
+
+    /** Melodyne can hang for good if its document is destroyed on the message thread: that thread waits for a worker
+        that needs it. So this runs on a thread of its own, once the plugin has finished (AraSlots::finishRetiring). */
+    void close()
+    {
+        if (document != nullptr)
+        {
+            {
+                const juce::ARAEditGuard guard (document->getDocumentController());
+                context.reset();
+            }
+            document.reset();
+        }
+    }
+
+    ~Document() { close(); }
+};
+
+struct AraSlots::Host
+{
+    std::shared_ptr<Document> doc;
+    std::unique_ptr<juce::AudioPluginInstance> instance;
+    juce::PluginDescription description;
     std::unique_ptr<HostModel::RegionSequence> sequence;
     std::unique_ptr<HostModel::AudioSource> source;
     std::unique_ptr<HostModel::AudioModification> modification;
@@ -241,11 +288,18 @@ struct AraSlots::Host
     juce::MidiBuffer midi;
     int channels = 1;
     std::atomic<bool> ready { false };
-    /** The plugin says it is reading or analysing the audio. */
-    std::shared_ptr<std::atomic<bool>> analysing = std::make_shared<std::atomic<bool>> (false);
     juce::int64 samples = 0;
     std::uint32_t seenRevision = 0;
     double modelRate = 0.0;
+
+    ARA::ARARegionSequenceProperties sequenceProperties (int track)
+    {
+        auto p = HostModel::RegionSequence::getEmptyProperties();
+        p.name = name.c_str();
+        p.orderIndex = track;
+        p.musicalContextRef = doc->context->getPluginRef();
+        return p;
+    }
 
     ARA::ARAAudioSourceProperties sourceProperties()
     {
@@ -267,7 +321,7 @@ struct AraSlots::Host
         p.durationInModificationTime = (double) samples / modelRate;
         p.startInPlaybackTime = 0.0;
         p.durationInPlaybackTime = p.durationInModificationTime;
-        p.musicalContextRef = context->getPluginRef();
+        p.musicalContextRef = doc->context->getPluginRef();
         p.regionSequenceRef = sequence->getPluginRef();
         p.name = name.c_str();
         return p;
@@ -276,10 +330,9 @@ struct AraSlots::Host
     ~Host()
     {
         stopPlugin();
-        closeDocument();
+        removeFromDocument();
     }
 
-    /** The plugin stops playing and goes. Its document stays for now: see closeDocument. */
     void stopPlugin()
     {
         if (instance == nullptr)
@@ -291,25 +344,16 @@ struct AraSlots::Host
         instance.reset();
     }
 
-    /** Melodyne can hang for good if its document is destroyed on the message thread: that thread waits for a worker
-        that needs it. So a document goes on a thread of its own, once the plugin has finished with the audio
-        (AraSlots::finishRetiring). */
-    void closeDocument()
+    void removeFromDocument()
     {
-        if (document != nullptr)
-        {
-            if (source != nullptr)
-                source->enableAudioSourceSamplesAccess (false);
-            {
-                const juce::ARAEditGuard guard (document->getDocumentController());
-                region.reset();
-                modification.reset();
-                source.reset();
-                sequence.reset();
-                context.reset();
-            }
-        }
-        document.reset();
+        if (doc == nullptr || doc->document == nullptr || source == nullptr)
+            return;
+        source->enableAudioSourceSamplesAccess (false);
+        const juce::ARAEditGuard guard (doc->document->getDocumentController());
+        region.reset();
+        modification.reset();
+        source.reset();
+        sequence.reset();
     }
 };
 
@@ -328,34 +372,62 @@ void AraSlots::load (int track, const CreatePlugin& create, const juce::PluginDe
     auto instance = create (description, error);
     if (instance == nullptr)
         return failed (error);
-    auto& keeperRef = keepers[description.createIdentifierString()];
-    auto keeper = keeperRef.lock();
-    if (keeper == nullptr)
-    {
-        keeper = create (description, error);
-        if (keeper == nullptr)
-            return failed (error);
-        keeperRef = keeper;
-    }
 
     auto host = std::make_shared<std::unique_ptr<Host>> (std::make_unique<Host>());
-    (*host)->keeper = std::move (keeper);
     (*host)->instance = std::move (instance);
     (*host)->description = description;
+    const auto key = description.createIdentifierString();
+    if (auto it = documents.find (key); it != documents.end())
+    {
+        (*host)->doc = it->second;
+        finishLoad (track, std::move (*host), state, archive, done);
+        return;
+    }
+
+    std::shared_ptr<juce::AudioPluginInstance> keeper = create (description, error);
+    if (keeper == nullptr)
+        return failed (error);
     auto* plugin = (*host)->instance.get();
     const std::weak_ptr<std::atomic<bool>> stillHere = alive;
 
-    juce::createARAFactoryAsync (*plugin, [this, track, host, state, archive, done, stillHere] (juce::ARAFactoryWrapper factory)
+    juce::createARAFactoryAsync (*plugin, [this, track, host, key, keeper, state, archive, done, stillHere] (juce::ARAFactoryWrapper factory)
     {
         if (stillHere.expired())
             return;
-        if (factory.get() == nullptr)
+        const auto problem = [&] (const juce::String& what)
         {
             if (done)
-                done ((*host)->description.name + " does not offer ARA.");
-            return;
+                done ((*host)->description.name + what);
+        };
+        if (factory.get() == nullptr)
+            return problem (" does not offer ARA.");
+
+        auto doc = documents[key];   // a slot that got here first, if the factory took its time
+        if (doc == nullptr)
+        {
+            doc = std::make_shared<Document>();
+            doc->keeper = keeper;
+            doc->factory = std::move (factory);
+            doc->document = juce::ARAHostDocumentController::create (doc->factory, "Oxide-3216 tape",
+                                                                     std::make_unique<AudioAccess> (tape, alive),
+                                                                     std::make_unique<Archiving>(),
+                                                                     nullptr,
+                                                                     std::make_unique<ModelUpdates> (*this, doc->analysing),
+                                                                     std::make_unique<Playback> (tape, alive));
+            if (doc->document == nullptr)
+            {
+                documents.erase (key);
+                return problem (" could not start an ARA document.");
+            }
+            auto& dc = doc->document->getDocumentController();
+            const juce::ARAEditGuard guard (dc);
+            auto cp = HostModel::MusicalContext::getEmptyProperties();
+            cp.name = "Tape";
+            doc->context = std::make_unique<HostModel::MusicalContext> (nullptr, dc, cp);
+            doc->emptySince = juce::Time::getMillisecondCounterHiRes();
+            documents[key] = doc;
         }
-        (*host)->factory = std::move (factory);
+        (*host)->doc = doc;
         finishLoad (track, std::move (*host), state, archive, done);
     });
 }
@@ -363,8 +435,7 @@ void AraSlots::load (int track, const CreatePlugin& create, const juce::PluginDe
 void AraSlots::finishLoad (int track, std::unique_ptr<Host> h, const juce::MemoryBlock& state, const juce::MemoryBlock& archive,
                            const std::function<void (const juce::String&)>& done)
 {
-    const juce::String n = "Tape track " + juce::String (track + 1);
-    h->name = n.toStdString();
+    h->name = nameFor (track).toStdString();
     h->sourceId = "oxide-tape-track-" + std::to_string (track + 1);
     h->modificationId = h->sourceId + "-edit";
     h->modelRate = rate > 0.0 ? rate : tape.getSampleRate();
@@ -372,45 +443,25 @@ void AraSlots::finishLoad (int track, std::unique_ptr<Host> h, const juce::Memor
     h->samples = juce::jmax ((juce::int64) h->modelRate, tape.getWrittenEnd (track));   // a blank track: a second of silence
     h->seenRevision = tape.getTrackRevision (track);
 
-    h->document = juce::ARAHostDocumentController::create (h->factory, n,
-                                                           std::make_unique<AudioAccess> (tape, track, alive),
-                                                           std::make_unique<Archiving>(),
-                                                           nullptr,
-                                                           std::make_unique<ModelUpdates> (*this, track, h->analysing),
-                                                           std::make_unique<Playback> (tape, alive));
-    if (h->document == nullptr)
-    {
-        if (done)
-            done (h->description.name + " could not start an ARA document.");
-        return;
-    }
-    auto& dc = h->document->getDocumentController();
+    auto& dc = h->doc->document->getDocumentController();
 
     bool restored = true;
     {
         const juce::ARAEditGuard guard (dc);
-        auto cp = HostModel::MusicalContext::getEmptyProperties();
-        cp.name = h->name.c_str();
-        h->context = std::make_unique<HostModel::MusicalContext> (nullptr, dc, cp);
+        h->sequence = std::make_unique<HostModel::RegionSequence> (nullptr, dc, h->sequenceProperties (track));
 
-        auto sp = HostModel::RegionSequence::getEmptyProperties();
-        sp.name = h->name.c_str();
-        sp.orderIndex = track;
-        sp.musicalContextRef = h->context->getPluginRef();
-        h->sequence = std::make_unique<HostModel::RegionSequence> (nullptr, dc, sp);
-
-        h->source = std::make_unique<HostModel::AudioSource> (reinterpret_cast<ARA::ARAAudioSourceHostRef> (h.get()), dc, h->sourceProperties());
+        h->source = std::make_unique<HostModel::AudioSource> (refFor<ARA::ARAAudioSourceHostRef> (track), dc, h->sourceProperties());
 
         auto mp = HostModel::AudioModification::getEmptyProperties();
         mp.name = h->name.c_str();
         mp.persistentID = h->modificationId.c_str();
-        h->modification = std::make_unique<HostModel::AudioModification> (nullptr, dc, *h->source, mp);
+        h->modification = std::make_unique<HostModel::AudioModification> (refFor<ARA::ARAAudioModificationHostRef> (track), dc, *h->source, mp);
 
-        h->region = std::make_unique<HostModel::PlaybackRegion> (nullptr, dc, *h->modification, h->regionProperties());
+        h->region = std::make_unique<HostModel::PlaybackRegion> (refFor<ARA::ARAPlaybackRegionHostRef> (track), dc, *h->modification, h->regionProperties());
 
         juce::String id;
         juce::MemoryBlock bytes;
-        if (! archive.isEmpty() && splitId (archive, id, bytes) && archiveFits (*h->factory.get(), id))
+        if (! archive.isEmpty() && splitId (archive, id, bytes) && archiveFits (*h->doc->factory.get(), id))
         {
             Archiving::Reader reader { &bytes, id };
             restored = dc.restoreObjectsFromArchive (Archiving::ReadRef::toHostRef (&reader), nullptr);
@@ -419,7 +470,7 @@ void AraSlots::finishLoad (int track, std::unique_ptr<Host> h, const juce::Memor
     h->source->enableAudioSourceSamplesAccess (true);
 
     const auto roles = ARA::kARAPlaybackRendererRole | ARA::kARAEditorRendererRole | ARA::kARAEditorViewRole;
-    auto extension = h->document->bindDocumentToPluginInstance (*h->instance, roles, roles);
+    auto extension = h->doc->document->bindDocumentToPluginInstance (*h->instance, roles, roles);
     if (! extension.isValid() || ! extension.getPlaybackRendererInterface().isValid())
     {
         if (done)
@@ -437,6 +488,7 @@ void AraSlots::finishLoad (int track, std::unique_ptr<Host> h, const juce::Memor
         h->instance->setStateInformation (state.getData(), (int) state.getSize());
     h->instance->prepareToPlay (h->modelRate, blockSize);
     h->ready = true;
+    ++h->doc->tracks;
 
     {
         const juce::SpinLock::ScopedLockType sl (slots[(size_t) track].lock);
@@ -461,7 +513,12 @@ void AraSlots::clear (int track)
         gone = std::move (s.host);
     }
     gone->stopPlugin();
-    retiring.push_back ({ std::move (gone), juce::Time::getMillisecondCounterHiRes() });
+    gone->removeFromDocument();
+    auto doc = gone->doc;
+    (*doc->analysing)[(size_t) track].store (false);
+    if (--doc->tracks == 0)
+        doc->emptySince = juce::Time::getMillisecondCounterHiRes();   // finishRetiring closes it soon, unless a slot takes it
+    gone.reset();
     s.bypassed = false;
     changed (track);
 }
@@ -508,7 +565,7 @@ void AraSlots::updateModel (int track)
     h->head.sampleRate = newRate;
     h->samples = length;
 
-    auto& dc = h->document->getDocumentController();
+    auto& dc = h->doc->document->getDocumentController();
     h->source->enableAudioSourceSamplesAccess (false);
     {
         const juce::ARAEditGuard guard (dc);
@@ -547,23 +604,28 @@ void AraSlots::setNonRealtime (bool on)
 void AraSlots::finishRetiring()
 {
     const auto now = juce::Time::getMillisecondCounterHiRes();
-    for (auto it = retiring.begin(); it != retiring.end();)
+    for (auto it = documents.begin(); it != documents.end();)
     {
-        it->host->document->getDocumentController().notifyModelUpdates();
-        const bool finished = now - it->since >= documentDelayMs && ! it->host->analysing->load();
-        if (finished)
+        auto doc = it->second;
+        if (doc == nullptr)
         {
-            // Off the message thread: Melodyne's workers need it while its document closes.
-            closingCount()->fetch_add (1);
-            std::thread ([host = std::shared_ptr<Host> (std::move (it->host)), c = closingCount()]
-            {
-                host->closeDocument();
-                c->fetch_sub (1);
-            }).detach();
-            it = retiring.erase (it);
+            it = documents.erase (it);
+            continue;
         }
-        else
+        doc->document->getDocumentController().notifyModelUpdates();
+        if (doc->tracks > 0 || now - doc->emptySince < documentDelayMs || doc->isAnalysing())
+        {
             ++it;
+            continue;
+        }
+        it = documents.erase (it);
+        closingCount()->fetch_add (1);
+        std::thread ([doc = std::move (doc), c = closingCount()]() mutable
+        {
+            doc->close();
+            doc.reset();
+            c->fetch_sub (1);
+        }).detach();
     }
 }
 
@@ -575,24 +637,40 @@ void AraSlots::tick()
         auto* h = slots[(size_t) t].host.get();
         if (h == nullptr)
             continue;
-        h->document->getDocumentController().notifyModelUpdates();
         // A take is finished, or the tape was erased or loaded: the plugin has to read it again.
         const bool taking = tape.isPlaying() && tape.isRecording (t);
         if (! taking && tape.getTrackRevision (t) != h->seenRevision)
             updateModel (t);
+
+        // The channel was renamed, or the track patched to another one.
+        const auto name = nameFor (t).toStdString();
+        if (name != h->name)
+        {
+            h->name = name;
+            const juce::ARAEditGuard guard (h->doc->document->getDocumentController());
+            h->sequence->update (h->sequenceProperties (t));
+            h->region->update (h->regionProperties());
+        }
     }
 }
 
-bool AraSlots::render (int track, juce::int64 position, float* dest, int numSamples) noexcept
+juce::String AraSlots::getTrackName (int track) const
+{
+    const auto& h = slots[(size_t) track].host;
+    return h != nullptr ? juce::String (h->name) : juce::String();
+}
+
+bool AraSlots::render (int track, juce::int64 position, float* dest, int numSamples, bool rolling) noexcept
 {
     auto& s = slots[(size_t) track];
-    if (s.bypassed.load (std::memory_order_relaxed))
-        return false;
     const juce::SpinLock::ScopedTryLockType tl (s.lock);
     if (! tl.isLocked() || s.host == nullptr || ! s.host->ready.load (std::memory_order_relaxed))
         return false;
 
+    // A bypassed plugin keeps running (it still has to follow the transport); its sound is left out.
+    const bool bypassed = s.bypassed.load (std::memory_order_relaxed);
     auto& h = *s.host;
+    h.head.rolling = rolling;
     const int bufferSize = h.buffer.getNumSamples();
     // The plugin's delay is covered by asking for the tape that far ahead.
     const int latency = h.instance->getLatencySamples();
@@ -604,10 +682,11 @@ bool AraSlots::render (int track, juce::int64 position, float* dest, int numSamp
         h.head.pos = position + done + latency;
         h.instance->processBlock (block, h.midi);
         h.midi.clear();
-        std::memcpy (dest + done, h.buffer.getReadPointer (0), sizeof (float) * (size_t) count);
+        if (! bypassed)
+            std::memcpy (dest + done, h.buffer.getReadPointer (0), sizeof (float) * (size_t) count);
         done += count;
     }
-    return true;
+    return ! bypassed;
 }
 
 juce::var AraSlots::save (const juce::File& folder)
@@ -627,10 +706,22 @@ juce::var AraSlots::save (const juce::File& folder)
         }
         if (newFolder || s.dirty.exchange (false) || ! file.existsAsFile())
         {
+            // This track's edits only: each slot has a file of its own, and can come back without the others.
+            const ARA::ARAAudioSourceRef sourceRef = h->source->getPluginRef();
+            const ARA::ARAAudioModificationRef modificationRef = h->modification->getPluginRef();
+            ARA::ARAStoreObjectsFilter filter {};
+            filter.structSize = sizeof (filter);
+            filter.documentData = ARA::kARATrue;
+            filter.audioSourceRefsCount = 1;
+            filter.audioSourceRefs = &sourceRef;
+            filter.audioModificationRefsCount = 1;
+            filter.audioModificationRefs = &modificationRef;
             juce::MemoryOutputStream bytes;
-            if (h->document->getDocumentController().storeObjectsToArchive (Archiving::WriteRef::toHostRef (&bytes), nullptr))
-                file.replaceWithData (withId (h->factory.get()->documentArchiveID, bytes.getMemoryBlock()).getData(),
-                                      withId (h->factory.get()->documentArchiveID, bytes.getMemoryBlock()).getSize());
+            if (h->doc->document->getDocumentController().storeObjectsToArchive (Archiving::WriteRef::toHostRef (&bytes), &filter))
+            {
+                const auto data = withId (h->doc->factory.get()->documentArchiveID, bytes.getMemoryBlock());
+                file.replaceWithData (data.getData(), data.getSize());
+            }
         }
         juce::MemoryBlock state;
         h->instance->getStateInformation (state);
@@ -674,6 +765,7 @@ juce::StringArray AraSlots::restore (const juce::var& v, const juce::File& folde
 
 #else   // no ARA SDK in this build ===============================================
 
+struct AraSlots::Document {};
 struct AraSlots::Host {};
 
 void AraSlots::load (int, const CreatePlugin&, const juce::PluginDescription&, const juce::MemoryBlock&,
@@ -684,6 +776,7 @@ void AraSlots::load (int, const CreatePlugin&, const juce::PluginDescription&, c
 }
 void AraSlots::finishLoad (int, std::unique_ptr<Host>, const juce::MemoryBlock&, const juce::MemoryBlock&, const std::function<void (const juce::String&)>&) {}
 void AraSlots::clear (int) {}
+juce::String AraSlots::getTrackName (int) const { return {}; }
 void AraSlots::finishRetiring() {}
 juce::AudioProcessor* AraSlots::getProcessor (int) const { return nullptr; }
 juce::PluginDescription AraSlots::getDescription (int) const { return {}; }
@@ -692,7 +785,7 @@ void AraSlots::updateModel (int) {}
 void AraSlots::prepare (double, int) {}
 void AraSlots::setNonRealtime (bool) {}
 void AraSlots::tick() {}
-bool AraSlots::render (int, juce::int64, float*, int) noexcept { return false; }
+bool AraSlots::render (int, juce::int64, float*, int, bool) noexcept { return false; }
 juce::var AraSlots::save (const juce::File&) { return juce::Array<juce::var>(); }
 juce::StringArray AraSlots::restore (const juce::var&, const juce::File&, const CreatePlugin&) { return {}; }
 
@@ -712,16 +805,23 @@ AraSlots::~AraSlots()
     tape.setPlaybackSource (nullptr);
     alive->store (false);
     clearAll();
-    // The documents that are left, once their plugins have finished. A plugin still busy after that is left behind:
-    // quitting matters more, and destroying it would hang (Host::closeDocument). Nothing it does can reach the tape now.
+    // The documents that are left, once their plugins have finished. One still busy after that is left behind: quitting
+    // matters more, and it could hang (Document::close). Nothing it does can reach the tape now.
     const auto giveUp = juce::Time::getMillisecondCounterHiRes() + quitWaitMs;
-    while ((! retiring.empty() || closingCount()->load() > 0) && juce::MessageManager::existsAndIsCurrentThread() && juce::Time::getMillisecondCounterHiRes() < giveUp)
+    while ((! documents.empty() || closingCount()->load() > 0) && juce::MessageManager::existsAndIsCurrentThread() && juce::Time::getMillisecondCounterHiRes() < giveUp)
     {
         juce::MessageManager::getInstance()->runDispatchLoopUntil (50);
         finishRetiring();
     }
-    for (auto& r : retiring)
-        r.host.release();
+    for (auto& d : documents)
+        new std::shared_ptr<Document> (std::move (d.second));
+    documents.clear();
+}
+
+juce::String AraSlots::nameFor (int track) const
+{
+    const auto name = trackName != nullptr ? trackName (track) : juce::String();
+    return name.isNotEmpty() ? name : "Tape track " + juce::String (track + 1);
 }
 
 void AraSlots::clearAll()

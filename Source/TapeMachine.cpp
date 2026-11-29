@@ -799,7 +799,10 @@ void TapeMachine::processSegment (float* const* tapeOut, int offset, int count,
         }
         else
         {
-            std::memset (play, 0, sizeof (float) * (size_t) count);
+            // Nothing off the tape, but a plugin on the track still runs. A track taking its input doesn't hear it.
+            auto* source = playbackSource.load (std::memory_order_acquire);
+            if (source == nullptr || ! source->render (t, pos, play, count, isPlay) || armed)
+                std::memset (play, 0, sizeof (float) * (size_t) count);
         }
 
         if (wobble)
@@ -848,7 +851,7 @@ void TapeMachine::processSegment (float* const* tapeOut, int offset, int count,
 void TapeMachine::playbackRead (int track, juce::int64 start, float* dest, int numSamples, bool armed) noexcept
 {
     auto* source = playbackSource.load (std::memory_order_acquire);
-    if (armed || source == nullptr || ! source->render (track, start, dest, numSamples))
+    if (armed || source == nullptr || ! source->render (track, start, dest, numSamples, true))
         readTrack (track, start, dest, numSamples);
 }
 
