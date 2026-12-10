@@ -1750,7 +1750,16 @@ namespace
         e.setInputSource (0, 0);
         check (! e.hasCable (P::mainL, out1) && e.hasCable (P::tapeOut, out1), "External Mix: the tape has the output, not Main L");
         e.pullCablesInto (out1);
-        check (e.hasCable (P::mainL, out1) && near (out (0), level, 1.0e-3f), "pull the tape's cable: Main L is back");
+        check (! e.hasCable (P::mainL, out1) && near (out (0), 0.0f), "pull the tape's cable: the output is silent, the mains stay out");
+        e.setMainOutput (0, 20);
+        e.setMainOutput (1, 21);
+        for (int k : { 2, 3 })
+        {
+            presets[(size_t) k].recall (e);
+            check (e.getMainCable (0) < 0 && e.getMainCable (1) < 0 && presets[(size_t) k].matches (e), (presets[(size_t) k].name + ": no main cables, wherever the mains are").toRawUTF8());
+        }
+        e.setMainOutput (0, 0);
+        e.setMainOutput (1, 1);
         presets[0].recall (e);
         check (e.getMainOutput (0) == 0 && e.getMainOutput (1) == 1, "and 1 to 1 after it as before");
     }

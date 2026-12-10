@@ -62,8 +62,8 @@ void PatchPreset::recall (AudioEngine& e) const
         const int to = mains[(size_t) side];
         if (to >= 0)
             e.setMainOutput (side, to);
-        else if (to == -1 || to == mainsHeldOff)
-            e.setMainPulled (side, to == -1);
+        else if (to == -1)
+            e.setMainPulled (side, true);
     }
     if (mains[0] == mainsConnected)
         e.connectMains();
@@ -113,8 +113,8 @@ const std::vector<PatchPreset>& PatchPreset::builtIn()
             PatchPreset p;
             p.name = name;
             p.keepsTalkback = true;
-            // Straight to tape, a real console does the mixing: the mains go nowhere.
-            const int m = tapeToOutputs ? mainsHeldOff : inputsToTape ? -1 : mainsConnected;
+            // Straight to tape or straight from it, a real console does the mixing: the mains go nowhere.
+            const int m = inputsToTape || tapeToOutputs ? -1 : mainsConnected;
             p.mains = { m, m };
             for (int i = 0; i < 16; ++i)
             {

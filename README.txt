@@ -299,12 +299,13 @@ Click it to recall a whole patch:
                     For use with a real console that does the routing and the mix: Main L / R are
                     pulled, so nothing plays from Oxide's main outs.
   External Mix      Interface inputs into the input channels; tape tracks 1-16 straight out of interface
-                    outputs 1-16, to mix on another console.
-  Just Tape         Inputs straight to tape and tape straight out, like a tape machine on its own. Armed
-                    tracks are heard on the interface outputs, not on the return channels.
-External Mix and Just Tape keep the console's own outs (main, monitor, aux and sub, with the click and
-talkback on them) off outputs 1-16: the patch bay then says "patch only, main mix held off" over the
-Interface outs. Pull the cable from an output, or recall another preset, and the console has it back.
+                    outputs 1-16, to mix on another console. Main L / R are pulled.
+  Just Tape         Inputs straight to tape and tape straight out, like a tape machine on its own. Main
+                    L / R are pulled. Armed tracks are heard on the interface outputs, not on the
+                    return channels.
+External Mix and Just Tape keep the console's other outs (monitor, aux and sub, with the click and
+talkback on them) off outputs 1-16 too: the patch bay then says "patch only, main mix held off" over the
+Interface outs. Pull the cable from an output and those have it back; 1 to 1 plugs the mains in again.
 Map the monitor outs above 16 (Audio device) to keep hearing the console.
 Save this patch as... keeps your own patch, for every session; the same menu saves over, renames and
 deletes them, and "Back to the patch before" undoes a recall. Presets leave MIDI instruments where they

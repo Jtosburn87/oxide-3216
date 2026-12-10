@@ -16,9 +16,8 @@ struct PatchPreset
     std::array<int, Patch::numDestinations> wires;      // interface input into each destination, -1 = none
     std::uint32_t directOuts = 0;                        // bit k = interface out k carries only what is patched into it
     /** The main outputs' cables: the interface out each side goes to (-1 = pulled). Or: not this preset's business
-        (they stay), or connected, wherever that is (outs 1 and 2 if they weren't), or just not pulled (the tape has
-        the outputs, and the mains come back on one whose cable is pulled). */
-    static constexpr int mainsStay = -2, mainsConnected = -3, mainsHeldOff = -4;
+        (they stay), or connected, wherever that is (outs 1 and 2 if they weren't). */
+    static constexpr int mainsStay = -2, mainsConnected = -3;
     std::array<int, 2> mains { mainsStay, mainsStay };
     /** An interface out that already has a job in Audio device (monitor, aux or sub out, or the main outs moved there)
         keeps it: this preset's cable into it is left out. */

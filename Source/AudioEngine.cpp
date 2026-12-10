@@ -505,7 +505,7 @@ void AudioEngine::render (const float* const* inputs, int numInputs, float* cons
     float* mainOut[2];
     for (size_t side = 0; side < 2; ++side)
         mainOut[side] = mainPulled[side].load (std::memory_order_relaxed) ? nullptr : mappedOut (mainOutput[side]);
-    const bool mainHeldOff = isDirect (mainOutput[0].load (std::memory_order_relaxed)) || isDirect (mainOutput[1].load (std::memory_order_relaxed));
+    const bool mainHeldOff = direct != 0 && mainOut[0] == nullptr && mainOut[1] == nullptr;
     if (mainLeft != nullptr || mainRight != nullptr)
     {
         mainOut[0] = mainLeft;   // offline render (export)
