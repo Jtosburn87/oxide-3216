@@ -28,6 +28,9 @@ jobs:
           Expand-Archive asiosdk.zip -DestinationPath asiosdk
           $header = Get-ChildItem asiosdk -Recurse -Filter iasiodrv.h | Select-Object -First 1
           if (-not $header) { throw "iasiodrv.h not found in the ASIO SDK download." }
+          # The SDK made its 32-bit integer an int32_t (late 2026); JUCE 8.0.8 passes longs. Both are 32 bits on Windows.
+          $asio = Join-Path $header.Directory.FullName 'asio.h'
+          (Get-Content $asio -Raw) -replace 'typedef\s+int32_t\s+ASIOInt32\s*;', 'typedef long ASIOInt32;' | Set-Content $asio -NoNewline
           "ASIO_SDK_DIR=$($header.Directory.Parent.FullName -replace '\\','/')" >> $env:GITHUB_ENV
 
       - name: Build   # newest Visual Studio on the runner (no -G: the image may not have 2022)
