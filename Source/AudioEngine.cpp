@@ -209,8 +209,11 @@ void AudioEngine::changeListenerCallback (juce::ChangeBroadcaster*)
     // A different interface (or none recorded yet): main goes to its outputs 1 and 2, switched on.
     mainDevice = device->getName();
     const int numOuts = device->getOutputChannelNames().size();
+    const bool pulled[2] { isMainPulled (0), isMainPulled (1) };   // the patch stays as it is
     setMainOutput (0, 0);
     setMainOutput (1, numOuts > 1 ? 1 : 0);
+    for (int side = 0; side < 2; ++side)
+        setMainPulled (side, pulled[side]);
 
     auto setup = deviceManager.getAudioDeviceSetup();
     bool missing = false;
@@ -293,7 +296,10 @@ int AudioEngine::getInputSource (int consoleChannel) const
 void AudioEngine::setInterfaceInput (int dest, int deviceInput)
 {
     if (juce::isPositiveAndBelow (dest, Patch::numDestinations))
+    {
         interfaceSource[(size_t) dest].store (juce::jlimit (-1, maxDeviceChannels - 1, deviceInput));
+        endDirectOutIfEmpty (dest);
+    }
 }
 
 int AudioEngine::getInterfaceInput (int dest) const
@@ -304,7 +310,10 @@ int AudioEngine::getInterfaceInput (int dest) const
 void AudioEngine::setMainOutput (int side, int deviceOutput)
 {
     if (side == 0 || side == 1)
+    {
         mainOutput[(size_t) side].store (juce::jlimit (-1, maxDeviceChannels - 1, deviceOutput));
+        mainPulled[(size_t) side].store (false);
+    }
 }
 
 int AudioEngine::getMainOutput (int side) const
@@ -479,13 +488,24 @@ void AudioEngine::render (const float* const* inputs, int numInputs, float* cons
     }
     const auto interfaceAt = [&] (int dest, int start) { return interfaceIn[dest] != nullptr ? interfaceIn[dest] + start : nullptr; };
 
-    float* mainOut[2] {};
-    for (int side = 0; side < 2; ++side)
+    const auto outFor = [&] (int dev) -> float*
     {
-        const int dev = mainOutput[(size_t) side].load (std::memory_order_relaxed);
         const int slot = juce::isPositiveAndBelow (dev, maxDeviceChannels) ? outputSlot[(size_t) dev] : -1;
-        mainOut[side] = juce::isPositiveAndBelow (slot, numOutputs) ? outputs[slot] : nullptr;
-    }
+        return juce::isPositiveAndBelow (slot, numOutputs) ? outputs[slot] : nullptr;
+    };
+    // The console's own outputs (main, monitor, aux, sub) stay off the direct outs.
+    const auto direct = directOuts.load (std::memory_order_relaxed);
+    const auto isDirect = [direct] (int dev) { return juce::isPositiveAndBelow (dev, Patch::numInterfaceOuts) && ((direct >> dev) & 1u) != 0; };
+    const auto mappedOut = [&] (const std::atomic<int>& mapping) -> float*
+    {
+        const int dev = mapping.load (std::memory_order_relaxed);
+        return isDirect (dev) ? nullptr : outFor (dev);
+    };
+
+    float* mainOut[2];
+    for (size_t side = 0; side < 2; ++side)
+        mainOut[side] = mainPulled[side].load (std::memory_order_relaxed) ? nullptr : mappedOut (mainOutput[side]);
+    const bool mainHeldOff = isDirect (mainOutput[0].load (std::memory_order_relaxed)) || isDirect (mainOutput[1].load (std::memory_order_relaxed));
     if (mainLeft != nullptr || mainRight != nullptr)
     {
         mainOut[0] = mainLeft;   // offline render (export)
@@ -493,22 +513,17 @@ void AudioEngine::render (const float* const* inputs, int numInputs, float* cons
     }
 
     // Optional extra outputs: aux masters and subs.
-    const auto outFor = [&] (int dev) -> float*
-    {
-        const int slot = juce::isPositiveAndBelow (dev, maxDeviceChannels) ? outputSlot[(size_t) dev] : -1;
-        return juce::isPositiveAndBelow (slot, numOutputs) ? outputs[slot] : nullptr;
-    };
     float* auxOut[Config::numAux];
     for (int k = 0; k < Config::numAux; ++k)
-        auxOut[k] = outFor (auxOutput[(size_t) k].load (std::memory_order_relaxed));
+        auxOut[k] = mappedOut (auxOutput[(size_t) k]);
     float* subOut[Config::numSubs][2];
     for (int k = 0; k < Config::numSubs; ++k)
         for (int side = 0; side < 2; ++side)
-            subOut[k][side] = outFor (subOutput[(size_t) k][(size_t) side].load (std::memory_order_relaxed));
+            subOut[k][side] = mappedOut (subOutput[(size_t) k][(size_t) side]);
     float* monitorOut[2] {};
     if (mainLeft == nullptr && mainRight == nullptr)   // not when exporting
         for (int side = 0; side < 2; ++side)
-            monitorOut[side] = outFor (monitorOutput[(size_t) side].load (std::memory_order_relaxed));
+            monitorOut[side] = mappedOut (monitorOutput[(size_t) side]);
 
     bool anySolo = false;
     for (auto* s : inputStrips)  anySolo = anySolo || s->controls.solo->on();
@@ -779,6 +794,12 @@ void AudioEngine::render (const float* const* inputs, int numInputs, float* cons
         // so it reaches the headphone mixes but never the main mix through an effect.
         const bool clickRendered = mainLeft == nullptr && mainRight == nullptr
                                    && tempo.renderClick (clickOut.data(), n, tapeFrom, tapeTo, tape.getSampleRate(), tape.isPlaying());
+        // Mixing outside on the direct outs, you hear the tape itself, which doesn't wait for the plugins.
+        const bool hearingTape = mainHeldOff && monitorOut[0] == nullptr && monitorOut[1] == nullptr;
+        if (clickRendered)
+            clickJack = clickOut;
+        else
+            juce::FloatVectorOperations::clear (clickJack.data(), n);
         // Held back like every other output (and its delayed tail still comes out after the last beat).
         if (clickRendered)
             clickTail = outputDelay + n;
@@ -789,7 +810,11 @@ void AudioEngine::render (const float* const* inputs, int numInputs, float* cons
         }
         const bool clickNow = clickRendered || clickTail > 0;
         if (clickNow)
+        {
             clickDelay.process (clickOut.data(), n, outputDelay);
+            if (! hearingTape)
+                juce::FloatVectorOperations::copy (clickJack.data(), clickOut.data(), n);   // in step with the mix
+        }
         if (clickNow)
             for (int k = 0; k < Config::numAux; ++k)
                 if (const float g = ChannelStrip::auxGain (tempo.clickAux[(size_t) k]->get()); g > 0.0f)
@@ -807,7 +832,7 @@ void AudioEngine::render (const float* const* inputs, int numInputs, float* cons
         // What you hear is late by the compensation plus the master inserts: overdubs must be too.
         const int extra = compensation + masterInserts.getLatency();
         pluginLatency.store (extra, std::memory_order_relaxed);
-        tape.setLatency (reportedLatency.load (std::memory_order_relaxed) + recordOffset.load (std::memory_order_relaxed) + extra);
+        tape.setLatency (reportedLatency.load (std::memory_order_relaxed) + recordOffset.load (std::memory_order_relaxed) + (hearingTape ? 0 : extra));
 
         // Main fader (one smoothed gain for both sides).
         if (mainGainL.settled (mainT))
@@ -976,6 +1001,130 @@ void AudioEngine::setPatch (int dest, PatchMask sources)
         sources &= ~PatchMask::bit (Patch::tbLimiterOut);   // the TB limiter cannot be patched into itself
     patch[(size_t) dest][0].store (sources.words[0]);
     patch[(size_t) dest][1].store (sources.words[1]);
+    endDirectOutIfEmpty (dest);
+}
+
+void AudioEngine::setDirectOut (int k, bool on)
+{
+    if (! juce::isPositiveAndBelow (k, Patch::numInterfaceOuts))
+        return;
+    const auto bit = std::uint32_t (1) << k;
+    if (on) directOuts.fetch_or (bit);
+    else    directOuts.fetch_and (~bit);
+    endDirectOutIfEmpty (Patch::interfaceOut + k);
+}
+
+bool AudioEngine::isDirectOut (int k) const
+{
+    return juce::isPositiveAndBelow (k, Patch::numInterfaceOuts) && ((directOuts.load() >> k) & 1u) != 0;
+}
+
+void AudioEngine::endDirectOutIfEmpty (int dest)
+{
+    const int k = dest - Patch::interfaceOut;
+    if (juce::isPositiveAndBelow (k, Patch::numInterfaceOuts) && ! getPatch (dest).any() && getInterfaceInput (dest) < 0)
+        directOuts.fetch_and (~(std::uint32_t (1) << k));
+}
+
+int AudioEngine::getMainCable (int side) const
+{
+    const int k = getMainOutput (side);
+    return juce::isPositiveAndBelow (k, Patch::numInterfaceOuts) && ! isDirectOut (k) && ! isMainPulled (side) ? k : -1;
+}
+
+void AudioEngine::setMainPulled (int side, bool pulled)
+{
+    if (side == 0 || side == 1)
+        mainPulled[(size_t) side].store (pulled);
+}
+
+bool AudioEngine::isMainPulled (int side) const
+{
+    return (side == 0 || side == 1) && mainPulled[(size_t) side].load();
+}
+
+void AudioEngine::connectMains()
+{
+    auto* device = deviceManager.getCurrentAudioDevice();
+    const bool mono = device != nullptr && device->getOutputChannelNames().size() == 1;
+    if (getMainOutput (0) < 0) setMainOutput (0, 0);
+    if (getMainOutput (1) < 0) setMainOutput (1, mono ? 0 : 1);
+    setMainPulled (0, false);
+    setMainPulled (1, false);
+}
+
+bool AudioEngine::hasCable (int source, int dest) const
+{
+    if (getPatch (dest).test (source))
+        return true;
+    const int k = dest - Patch::interfaceOut;
+    return k >= 0 && (source == Patch::mainL || source == Patch::mainR) && getMainCable (source - Patch::mainL) == k;
+}
+
+void AudioEngine::toggleCable (int source, int dest)
+{
+    const bool toOutput = juce::isPositiveAndBelow (dest - Patch::interfaceOut, Patch::numInterfaceOuts);
+    const bool main = toOutput && (source == Patch::mainL || source == Patch::mainR);
+    const int side = source - Patch::mainL;
+    if (hasCable (source, dest))
+    {
+        if (main && getMainCable (side) == dest - Patch::interfaceOut)
+            setMainPulled (side, true);
+        setPatch (dest, getPatch (dest) & ~PatchMask::bit (source));
+    }
+    else if (main && (getMainOutput (side) < 0 || isMainPulled (side)) && ! isDirectOut (dest - Patch::interfaceOut))
+        setMainOutput (side, dest - Patch::interfaceOut);
+    else
+        setPatch (dest, getPatch (dest) | PatchMask::bit (source));
+}
+
+void AudioEngine::pullCablesFrom (int source)
+{
+    // Which of them are main outputs first: pulling a cable can let a held-off main output back on.
+    if (source == Patch::mainL || source == Patch::mainR)
+        if (getMainCable (source - Patch::mainL) >= 0)
+            setMainPulled (source - Patch::mainL, true);
+    for (int d = 0; d < Patch::numDestinations; ++d)
+        setPatch (d, getPatch (d) & ~PatchMask::bit (source));
+}
+
+void AudioEngine::pullCablesInto (int dest)
+{
+    for (int side = 0; side < 2; ++side)
+        if (dest >= Patch::interfaceOut && getMainCable (side) == dest - Patch::interfaceOut)
+            setMainPulled (side, true);
+    setPatch (dest, 0);
+}
+
+void AudioEngine::switchOnPatchedChannels()
+{
+    auto* device = deviceManager.getCurrentAudioDevice();
+    if (device == nullptr)
+        return;
+    for (int t = 0; t < Config::numTracks; ++t)
+        if (tape.isRecording (t))
+            return;
+
+    const int numIns = device->getInputChannelNames().size(), numOuts = device->getOutputChannelNames().size();
+    const auto activeIns = device->getActiveInputChannels(), activeOuts = device->getActiveOutputChannels();
+    auto ins = activeIns, outs = activeOuts;
+    for (int d = 0; d < Patch::numDestinations; ++d)
+    {
+        if (const int dev = getInterfaceInput (d); juce::isPositiveAndBelow (dev, numIns))
+            ins.setBit (dev);
+        if (const int k = d - Patch::interfaceOut; juce::isPositiveAndBelow (k, numOuts) && (getPatch (d).any() || getInterfaceInput (d) >= 0))
+            outs.setBit (k);
+    }
+    for (int side = 0; side < 2; ++side)
+        if (const int k = getMainCable (side); juce::isPositiveAndBelow (k, numOuts))
+            outs.setBit (k);
+    if (ins == activeIns && outs == activeOuts)
+        return;
+    auto setup = deviceManager.getAudioDeviceSetup();
+    setup.useDefaultInputChannels = setup.useDefaultOutputChannels = false;
+    setup.inputChannels = ins;
+    setup.outputChannels = outs;
+    deviceManager.setAudioDeviceSetup (setup, true);
 }
 
 PatchMask AudioEngine::getPatch (int dest) const
@@ -985,6 +1134,9 @@ PatchMask AudioEngine::getPatch (int dest) const
 
 void AudioEngine::clearPatch()
 {
+    directOuts.store (0);
+    for (auto& m : mainPulled)
+        m.store (false);
     for (auto& p : patch)
         for (auto& w : p)
             w.store (0);
@@ -1006,6 +1158,7 @@ const float* AudioEngine::patchSource (int s, int phase) const noexcept
     // phase: 0 = nothing processed yet this block, 1 = input strips done, 2 = tape done, 3 = returns done, 4 = all.
     // Anything not processed yet comes from the previous block.
     const float* previous = patchPrevious[(size_t) s].data();
+    if (s == Patch::clickOut) return phase >= 4 ? clickJack.data() : previous;
     if (s >= Patch::instrumentOut) return midi.output (s - Patch::instrumentOut);   // rendered at the start of every block
     if (s == Patch::oscillator) return oscOut.data();   // made at the start of every block
     if (s == Patch::tbLimiterOut) return phase >= 4 ? tbLimOut.data() : previous;

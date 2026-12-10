@@ -73,7 +73,8 @@ public:
         static constexpr int channelOut = 0, returnOut = 16, tapeOut = 32, auxOut = 48, subOut = 56, mainL = 60, mainR = 61, oscillator = 62,
                              tbLimiterOut = 63,
                              instrumentOut = 64;   // MIDI track slot k's instrument: instrumentOut + 2k (left), + 2k + 1 (right)
-        static constexpr int numSources = instrumentOut + 2 * Config::numMidiTracks;
+        static constexpr int clickOut = instrumentOut + 2 * Config::numMidiTracks;   // the click after its level and EQ, whatever its sends
+        static constexpr int numSources = clickOut + 1;
         static_assert (numSources <= PatchMask::numBits, "the cable mask has room for every source");
         // Destinations
         static constexpr int tapeIn = 0, returnIn = 16, channelIn = 32, talkbackIn = 48, tbLimiterIn = 49, tbSend = 50,
@@ -92,6 +93,33 @@ public:
     void setPatch (int destination, PatchMask sources);
     PatchMask getPatch (int destination) const;
     void clearPatch();
+
+    /** A direct interface out carries only what is patched into it: main, monitor, aux and sub outs mapped to the same
+        output are held off it (their mapping stays). Ends when its last cable comes out. Message thread. */
+    void setDirectOut (int interfaceOut, bool);
+    bool isDirectOut (int interfaceOut) const;
+
+    /** The main outputs (setMainOutput) are cables on the patch bay too: from Main L / R into the interface out they
+        are mapped to. Returns that interface out, or -1 (not connected, pulled, or held off by a direct out). */
+    int getMainCable (int side) const;
+    /** A pulled main cable: that side plays nowhere. It belongs to the patch (and the session); the output it is
+        mapped to is the studio's and stays for the next song. setMainOutput plugs it back in. */
+    void setMainPulled (int side, bool);
+    bool isMainPulled (int side) const;
+    /** Plugs both main sides in, where they are mapped, or into interface outs 1 / 2 if they are not. */
+    void connectMains();
+
+    // Cables as you plug them on the patch bay, the main outputs' among them.
+    bool hasCable (int source, int destination) const;
+    /** Plugs a cable, or pulls it if it is there. Main L / R into an interface out becomes that side's main output if
+        it has none (with the solo and the click, like any main output); otherwise it is an extra feed of the mix. */
+    void toggleCable (int source, int destination);
+    void pullCablesFrom (int source);
+    void pullCablesInto (int destination);
+
+    /** Switches on the interface's channels the patch uses, if any are off (the device restarts then).
+        Left alone while a track is recording. Message thread. */
+    void switchOnPatchedChannels();
 
     /** Routes MIDI track `slot`'s instrument (the MIDI page's routing button): into input strips or tape ins,
         one for a mono instrument, an odd/even pair for a stereo one (which also links a pair of input strips).
@@ -291,7 +319,7 @@ private:
     Block mixL {}, mixR {};
     Block oscOut {};
     Block tbLimOut {};
-    Block clickOut {};
+    Block clickOut {}, clickJack {};   // clickJack: the click on the patch bay
     Block soloL {}, soloR {};
     Block soloReturnL {}, soloReturnR {};   // the effects heard with a solo (see BusPointers::soloAuxes)
     std::array<Block, Config::numSubs> subL {}, subR {};
@@ -301,6 +329,10 @@ private:
     // Each destination's cable mask, as two words (a 128-bit atomic would not be lock free). A change between the
     // two stores is at worst one block with half a change in it.
     std::array<std::array<std::atomic<std::uint64_t>, 2>, Patch::numDestinations> patch;
+    std::atomic<std::uint32_t> directOuts { 0 };   // bit k = interface out k (see setDirectOut)
+    static_assert (Patch::numInterfaceOuts <= 32);
+    std::array<std::atomic<bool>, 2> mainPulled {};
+    void endDirectOutIfEmpty (int destination);
     PatchMask loadPatch (int dest) const noexcept
     {
         return { patch[(size_t) dest][0].load (std::memory_order_relaxed), patch[(size_t) dest][1].load (std::memory_order_relaxed) };

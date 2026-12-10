@@ -51,6 +51,7 @@ add_library(Oxide3216Core STATIC
     Source/TapeFiles.cpp
     Source/Params.cpp
     Source/Scenes.cpp
+    Source/PatchPresets.cpp
     Source/Tempo.cpp
     Source/MidiEngine.cpp
     Source/MidiOut.cpp

@@ -236,8 +236,11 @@ public:
                 e.setPatch (P::tapeIn + 2, std::uint64_t (1) << (P::channelOut + 7));
                 e.setPatch (P::channelIn + 15, (std::uint64_t (1) << (P::subOut + 1)) | (std::uint64_t (1) << P::mainL));
                 e.setPatch (P::returnIn + 12, std::uint64_t (1) << (P::tapeOut + 3));
+                if (const int k = args.indexOf ("patchbay") + 1; k < args.size())   // a built-in preset: 1 to 4
+                    if (const int n = args[k].getIntValue(); n >= 1 && n <= (int) PatchPreset::builtIn().size())
+                        PatchPreset::builtIn()[(size_t) n - 1].recall (e);
                 auto panel = std::make_unique<PatchBayPanel> (e, nullptr);
-                panel->setSize (1500, 520);
+                panel->setSize (1500, 620);
                 view = std::move (panel);
             }
             else if (args.contains ("channel"))

@@ -4,6 +4,7 @@
 
 #include <juce_audio_utils/juce_audio_utils.h>
 #include "AudioEngine.h"
+#include "PatchPresets.h"
 #include "PluginManager.h"
 #include "Session.h"
 #include "TapeFiles.h"
@@ -1681,6 +1682,212 @@ namespace
             oneToOne = oneToOne && e.getInputSource (c) == c;
         check (noCables && noWires && oneToOne, "reset: no cables, no interface wires, channel strips 1 to 1");
         check (near (tapeLevel (0), 0.25f), "reset: the channel 1 -> tape 1 normal is back");
+    }
+
+    void testMainCables()
+    {
+        using P = AudioEngine::Patch;
+        std::puts ("The main outs as cables on the patch bay");
+        const auto& presets = PatchPreset::builtIn();
+        TestEngine e;
+        e.prepare (48000.0, channels ({ 0 }), channels ({ 0, 1, 2, 3 }));
+        for (int c = 1; c < AudioEngine::numConsoleInputs; ++c)
+            e.inputStrips[c]->controls.main->set (0.0f);
+        Buffers b (1, 4, 256);
+        std::fill (b.in[0].begin(), b.in[0].end(), 0.1f);
+        const auto out = [&] (int o) { settle (e, b); return b.out[(size_t) o][200]; };
+        const int out1 = P::interfaceOut, out2 = P::interfaceOut + 1, out3 = P::interfaceOut + 2;
+
+        presets[0].recall (e);
+        check (e.hasCable (P::mainL, out1) && e.hasCable (P::mainR, out2) && ! e.hasCable (P::mainL, out2), "1 to 1: Main L / R into interface outs 1 / 2");
+        const float level = out (0);
+        check (near (level, 0.1f * pan, 1.0e-3f) && near (out (1), level, 1.0e-3f), "the mix is there once, not doubled");
+
+        e.toggleCable (P::mainL, out1);
+        check (! e.hasCable (P::mainL, out1) && near (out (0), 0.0f) && near (out (1), level, 1.0e-3f), "pull Main L: output 1 is silent");
+        check (! presets[0].matches (e), "no longer 1 to 1");
+        e.toggleCable (P::mainL, out3);
+        check (e.getMainOutput (0) == 2 && near (out (2), level, 1.0e-3f), "plug it into output 3: the main out moves there");
+        check (! presets[0].matches (e), "Aux 1 is on output 3 too: not the 1 to 1 patch");
+        presets[0].recall (e);
+        check (presets[0].matches (e) && e.getMainOutput (0) == 2 && ! e.hasCable (P::auxOut, out3) && e.hasCable (P::auxOut + 1, P::interfaceOut + 3),
+               "1 to 1 with the main out moved: it stays there, Aux 1 keeps off it");
+        e.toggleCable (P::mainL, out1);
+        check (near (out (0), level, 1.0e-3f) && near (out (2), level, 1.0e-3f), "a second cable feeds another output");
+        e.pullCablesFrom (P::mainL);
+        check (near (out (0), 0.0f) && near (out (2), 0.0f) && e.getMainCable (0) == -1, "pull all of Main L's");
+        e.pullCablesInto (out2);
+        check (near (out (1), 0.0f) && e.getMainCable (1) == -1, "pull the cable out of output 2");
+        auto unplugged = PatchPreset::capture (e);
+        presets[0].recall (e);
+        check (near (out (2), level, 1.0e-3f) && near (out (1), level, 1.0e-3f) && presets[0].matches (e), "1 to 1 plugs the mains back in where they were");
+        unplugged.name = "A";
+        PatchPreset::fromVar (unplugged.toVar())->recall (e);
+        check (near (out (2), 0.0f) && near (out (1), 0.0f) && unplugged.matches (e), "your own patch remembers the mains");
+        e.setMainOutput (0, 0);
+        check (near (out (0), level, 1.0e-3f), "choosing a main out in Audio device plugs it back in");
+
+        // The auxes on the outputs after the mains.
+        presets[0].recall (e);
+        bool auxes = true;
+        for (int a = 0; a < Config::numAux; ++a)
+            auxes = auxes && e.getPatch (P::interfaceOut + 2 + a) == PatchMask::bit (P::auxOut + a);
+        check (auxes && ! e.getPatch (P::interfaceOut + 10).any(), "1 to 1: Aux 1-8 on interface outs 3-10");
+        e.inputStrips[0]->controls.auxLevel[1]->set (1.0f);
+        const float aux2 = out (3);
+        check (aux2 > 0.05f && near (b.out[2][200], 0.0f), "a send to Aux 2 comes out of output 4");
+        e.setMonitorOutput (0, 2);
+        e.setAuxOutput (1, 3);
+        presets[0].recall (e);
+        check (! e.getPatch (out3).any() && presets[0].matches (e), "an output the monitors are on is left to them");
+        check (near (out (3), aux2, 1.0e-3f), "an aux already mapped to its output is there once");
+        e.setMonitorOutput (0, -1);
+        e.setAuxOutput (1, -1);
+        e.inputStrips[0]->controls.auxLevel[1]->set (0.0f);
+
+        presets[1].recall (e);
+        presets[2].recall (e);
+        e.setInputSource (0, 0);
+        check (! e.hasCable (P::mainL, out1) && e.hasCable (P::tapeOut, out1), "External Mix: the tape has the output, not Main L");
+        e.pullCablesInto (out1);
+        check (e.hasCable (P::mainL, out1) && near (out (0), level, 1.0e-3f), "pull the tape's cable: Main L is back");
+        presets[0].recall (e);
+        check (e.getMainOutput (0) == 0 && e.getMainOutput (1) == 1, "and 1 to 1 after it as before");
+    }
+
+    void testPatchPresets()
+    {
+        using P = AudioEngine::Patch;
+        std::puts ("Patch presets");
+        const auto& presets = PatchPreset::builtIn();
+        const auto& oneToOne = presets[0]; const auto& straightToTape = presets[1];
+        const auto& externalMix = presets[2]; const auto& justTape = presets[3];
+
+        TestEngine e;
+        e.prepare (48000.0, channels ({ 0, 1 }), channels ({ 0, 1, 2 }));
+        e.tape.characterOn = false;
+        for (int t = 0; t < 3; ++t)
+            e.tape.arm[t]->set (1.0f);
+        Buffers b (2, 3, 256);
+        std::fill (b.in[0].begin(), b.in[0].end(), 0.1f);
+        std::fill (b.in[1].begin(), b.in[1].end(), 0.2f);
+        const auto tapeLevel = [&] (int t) { e.tape.takeOutputPeak (t); settle (e, b); return e.tape.takeOutputPeak (t); };
+        const auto inputLevel = [&] (int c) { e.inputStrips[c]->takePeak(); settle (e, b); return e.inputStrips[c]->takePeak(); };
+        const auto out = [&] (int o) { return b.out[(size_t) o][200]; };
+
+        oneToOne.recall (e);
+        check (oneToOne.matches (e), "1 to 1 recalled");
+        settle (e, b);
+        const float mainLevel = out (0);
+        check (mainLevel > 0.05f, "1 to 1: the mix is on output 1");
+
+        // The talkback mic is not a preset's business.
+        e.setInterfaceInput (P::talkbackIn, 1);
+        straightToTape.recall (e);
+        check (straightToTape.matches (e) && ! oneToOne.matches (e) && e.getInterfaceInput (P::talkbackIn) == 1, "Straight To Tape recalled, talkback mic kept");
+        check (near (tapeLevel (0), 0.1f) && near (tapeLevel (1), 0.2f), "Straight To Tape: inputs on their tracks");
+        check (inputLevel (0) == 0.0f, "Straight To Tape: the input strips are out of the way");
+        e.oscLevel->set (0.0f);
+        e.setPatch (P::channelIn, PatchMask::bit (P::oscillator));   // something in the mix
+        check (inputLevel (0) > 0.1f && near (out (0), 0.0f) && near (out (1), 0.0f), "Straight To Tape: the mix goes nowhere");
+        e.setPatch (P::channelIn, 0);
+        check (! e.getPatch (P::returnIn).any() && e.getMainOutput (0) == 0, "Straight To Tape: no cables to the returns, the main output mapping is kept");
+        {
+            const auto folder = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("Oxide3216TestMains");
+            folder.deleteRecursively();
+            TestEngine other;
+            other.prepare (48000.0, channels ({ 0 }), channels ({ 0, 1 }));
+            Session::save (other, folder);   // another song, with its mains
+            Session::save (e, folder.getChildFile ("b"));
+            check (Session::load (other, nullptr, folder.getChildFile ("b")).ok && straightToTape.matches (other), "the session keeps the mains pulled");
+            check (Session::load (other, nullptr, folder).ok && other.hasCable (P::mainL, P::interfaceOut), "the next song has its mains");
+            folder.deleteRecursively();
+        }
+
+        externalMix.recall (e);
+        check (inputLevel (0) > 0.05f, "External Mix: inputs on the input strips");
+        const float t1 = tapeLevel (0), t2 = tapeLevel (1);
+        settle (e, b);
+        check (t1 > 0.05f && near (out (0), t1, 1.0e-3f) && near (out (1), t2, 1.0e-3f) && near (out (2), 0.0f),
+               "External Mix: tape 1 to 1 on the outputs, no mix on top");
+        check (e.getMainOutput (0) == 0 && e.getMainOutput (1) == 1, "External Mix: the main output mapping is kept");
+
+        justTape.recall (e);
+        settle (e, b);
+        check (near (out (0), 0.1f, 1.0e-3f) && near (out (1), 0.2f, 1.0e-3f) && inputLevel (0) == 0.0f, "Just Tape: in and out 1 to 1 through the tape");
+
+        bool returnsFree = true;
+        for (int r = 0; r < Config::numReturnStrips; ++r)
+            returnsFree = returnsFree && ! e.getPatch (P::returnIn + r).any();
+        check (returnsFree, "Just Tape: no cables to the returns");
+
+        // Pulling the last cable gives the output back to the mix.
+        e.setPatch (P::interfaceOut, 0);
+        check (! e.isDirectOut (0) && e.isDirectOut (1), "an emptied interface out is the console's again");
+        oneToOne.recall (e);
+        settle (e, b);
+        check (near (out (0), mainLevel, 1.0e-3f) && oneToOne.matches (e), "back to 1 to 1: the mix is back");
+
+        // Your own: round trip through the settings text.
+        e.setPatch (P::returnIn + 5, PatchMask::bit (P::auxOut + 2));
+        e.setPatch (P::interfaceOut + 2, PatchMask::bit (P::tapeOut + 4));
+        e.setDirectOut (2, true);
+        e.setInputSource (3, 9);
+        std::vector<PatchPreset> mine { PatchPreset::capture (e) };
+        mine[0].name = PatchPreset::uniqueName ({}, "just tape");
+        check (mine[0].name == "just tape 2", "a saved patch can't take a built-in name");
+        const auto back = PatchPreset::listFromVar (juce::JSON::parse (juce::JSON::toString (PatchPreset::listToVar (mine))));
+        oneToOne.recall (e);
+        check (back.size() == 1 && back[0].name == "just tape 2" && ! back[0].matches (e), "saved patch read back");
+        back[0].recall (e);
+        check (back[0].matches (e) && e.getPatch (P::returnIn + 5).test (P::auxOut + 2) && e.isDirectOut (2)
+               && e.getInputSource (3) == 9 && e.getInterfaceInput (P::talkbackIn) == 1, "saved patch recalled whole");
+        oneToOne.recall (e);
+
+        // Patch presets and console scenes are two separate things.
+        auto* fader = e.inputStrips[0]->controls.fader;
+        fader->set (40.0f);
+        e.scenes.store (0, "A");
+        check (! juce::JSON::toString (e.scenes.toVar()).containsIgnoreCase ("patch"), "a scene holds nothing of the patch");
+        fader->set (70.0f);
+        justTape.recall (e);
+        check (fader->get() == 70.0f, "a patch preset leaves the faders alone");
+        e.scenes.recall (0);
+        for (int i = 0; i < 20; ++i)
+            settle (e, b);
+        check (justTape.matches (e), "recalling a scene leaves the patch alone");
+
+        // A MIDI instrument keeps its input; moving it away brings back the new patch, not the old one.
+        oneToOne.recall (e);
+        const int slot = e.midi.addTrack();
+        e.routeInstrument (slot, { Midi::Route::tape, 2 });
+        check (oneToOne.matches (e), "an instrument's routing is not part of the patch");
+        justTape.recall (e);
+        check (justTape.matches (e) && e.getInstrumentRoute (slot).kind == Midi::Route::tape, "an instrument stays routed through a recall");
+        e.routeInstrument (slot, {});
+        check (justTape.matches (e) && e.getInterfaceInput (P::tapeIn + 2) == 2, "unrouting it gives the input to the recalled patch");
+
+        // With the session.
+        const auto folder = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("Oxide3216TestPatch");
+        folder.deleteRecursively();
+        check (Session::save (e, folder).ok, "session saved");
+        TestEngine other;
+        other.prepare (48000.0, channels ({ 0 }), channels ({ 0, 1 }));
+        other.setInterfaceInput (P::talkbackIn, 6);
+        check (Session::load (other, nullptr, folder).ok && justTape.matches (other) && other.getInterfaceInput (P::talkbackIn) == 6,
+               "the session brings its whole patch back, not the talkback mic");
+        // A session from before the wiring was saved.
+        const auto json = folder.getChildFile ("session.json");
+        auto old = juce::JSON::parse (json);
+        old.getDynamicObject()->removeProperty ("patchWires");
+        old.getDynamicObject()->removeProperty ("directOuts");
+        old.getDynamicObject()->setProperty ("patch", juce::Array<juce::var>());
+        json.replaceWithText (juce::JSON::toString (old));
+        check (Session::load (other, nullptr, folder).ok && other.getInputSource (0) == 0 && other.getInputSource (15) == 15 && other.getInterfaceInput (P::tapeIn) < 0,
+               "an older session after a straight to tape one has its inputs 1 to 1");
+        other.setInputSource (0, 5);
+        check (Session::load (other, nullptr, folder).ok && other.getInputSource (0) == 5, "an older session keeps the input wiring in use");
+        folder.deleteRecursively();
     }
 
     /** Stand-in for a VST3: gain plus a fixed latency (a pure delay), optionally with a mono input. */
@@ -3590,6 +3797,55 @@ namespace
         run (1);
     }
 
+    void testClickJack()
+    {
+        using P = AudioEngine::Patch;
+        std::puts ("The click on the patch bay");
+        TestEngine e;
+        e.prepare (48000.0, channels ({ 0 }), channels ({ 0, 1, 2, 3 }));
+        e.masterInserts.setSlot (0, std::make_unique<TestPlugin> (1.0f, 100), testDescription ("Delay 100"));
+        e.tape.characterOn = false;
+        const std::vector<float> silence (480000, 0.0f);
+        e.tape.writeTrack (0, 0, silence.data(), (int) silence.size());   // a blank tape does not play
+        e.tape.setLength ((juce::int64) silence.size());
+        e.tempo.clickOn->set (1.0f);
+        e.tempo.clickMain->set (0.0f);
+        e.setPatch (P::interfaceOut + 3, PatchMask::bit (P::clickOut));
+
+        Buffers b (1, 4, 256);
+        std::vector<float> outs[4];
+        const auto play = [&]
+        {
+            for (auto& o : outs) o.clear();
+            e.tape.locate (0);
+            b.run (e);
+            e.tape.play();
+            for (int i = 0; i < 100; ++i)
+            {
+                b.run (e);
+                for (int o = 0; o < 4; ++o)
+                    outs[o].insert (outs[o].end(), b.out[(size_t) o].begin(), b.out[(size_t) o].end());
+            }
+            e.tape.stop();
+            for (int i = 0; i < 40; ++i) b.run (e);
+        };
+        const auto peak = [] (const std::vector<float>& v) { float p = 0.0f; for (float x : v) p = juce::jmax (p, std::abs (x)); return p; };
+        const auto first = [] (const std::vector<float>& v) { for (size_t i = 0; i < v.size(); ++i) if (std::abs (v[i]) > 0.001f) return (int) i; return -1; };
+        play();
+        check (peak (outs[3]) > 0.05f, "click jack into interface out 4");
+        check (peak (outs[0]) < 0.001f && peak (outs[1]) < 0.001f && peak (outs[2]) < 0.001f, "and nowhere else with its main send off");
+        const int withMix = first (outs[3]);
+        check (std::abs (b.out[3][200]) == 0.0f, "silent once the tape has stopped");
+
+        PatchPreset::builtIn()[2].recall (e);
+        check (! e.getPatch (P::interfaceOut + 3).test (P::clickOut), "External Mix takes the output for the tape");
+        e.setPatch (P::interfaceOut + 3, PatchMask::bit (P::clickOut));
+        play();
+        check (first (outs[3]) == withMix - 100, "External Mix: the click is in step with the tape outs, not the plugins");
+        const auto kept = PatchPreset::listFromVar (PatchPreset::listToVar ([&] { auto p = PatchPreset::capture (e); p.name = "A"; return std::vector<PatchPreset> { p }; }()));
+        check (kept.size() == 1 && kept[0].matches (e), "a saved patch keeps the click's cable");
+    }
+
     void testClickStrip()
     {
         std::puts ("Click strip: aux sends for the headphones, the main send, pan, EQ");
@@ -4448,6 +4704,9 @@ int main (int argc, char** argv)
     testBusCompressor();
     testMasterSection();
     testPatchBay();
+    testPatchPresets();
+    testMainCables();
+    testClickJack();
     testInserts();
     testDelayCompensationOutputs();
     testBusAssignsAndAuxLinks();

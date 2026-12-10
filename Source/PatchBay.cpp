@@ -9,6 +9,7 @@ namespace
     constexpr int row1Top = 10, row1Bottom = 116, row2Top = 250, row2Bottom = 356, row3Top = 480, fieldH = 620;   // room below for hanging cables
     constexpr int dividerY = (row1Bottom + 58 + row2Top) / 2, divider2Y = (row2Bottom + 58 + row3Top) / 2;
     const juce::Colour wiringColour { 0xffe8dcc0 };
+    constexpr const char* interfaceOutTitle = "Interface out";
 
     juce::String sourceName (int s)
     {
@@ -19,6 +20,7 @@ namespace
         if (s < P::subOut)    return "Aux out " + juce::String (s - P::auxOut + 1);
         if (s < P::mainL)     return "Sub out " + juce::String (s - P::subOut + 1);
         if (s == P::oscillator) return "Oscillator";
+        if (s == P::clickOut) return "Click (its level and EQ are in Click Setup; not in exports)";
         if (s == P::tbLimiterOut) return "TB Limiter Out";
         if (s >= P::instrumentOut)
             return "MIDI track " + juce::String ((s - P::instrumentOut) / 2 + 1) + " instrument " + ((s - P::instrumentOut) % 2 == 0 ? "L" : "R");
@@ -37,10 +39,12 @@ namespace
         return "Channel strip in " + juce::String (d - P::channelIn + 1);
     }
 
-    /** A cable hangs below both of its ends. */
+    /** A cable hangs below both of its ends, less so between neighbouring columns: straight down to the jack under
+        it there is nothing to hang, and it stops at the hole. */
     juce::Path cablePath (juce::Point<float> a, juce::Point<float> b)
     {
-        const float low = juce::jmax (a.y, b.y) + 22.0f + 0.08f * a.getDistanceFrom (b);
+        const float slack = juce::jmin (1.0f, std::abs (a.x - b.x) / (2.0f * (float) jackW));
+        const float low = juce::jmax (a.y, b.y) + slack * (22.0f + 0.08f * a.getDistanceFrom (b));
         juce::Path p;
         p.startNewSubPath (a);
         p.cubicTo ({ a.x, low }, { b.x, low }, b);
@@ -133,6 +137,7 @@ public:
 juce::Colour PatchBayField::sourceColour (int s)
 {
     if (s == Patch::oscillator) return juce::Colour (0xff3fc1b8); // oscillator: teal
+    if (s == Patch::clickOut) return juce::Colour (0xffe8e14a);     // click: yellow
     if (s == Patch::tbLimiterOut) return juce::Colour (0xffff7a2e); // talkback limiter: orange
     if (s >= Patch::instrumentOut) return juce::Colour (0xffe07ad4); // MIDI instruments: pink
     if (s < Patch::returnOut) return juce::Colour (0xffd6392d);   // channel: red
@@ -150,7 +155,8 @@ PatchBayField::PatchBayField (AudioEngine& e, std::function<void()> changedCallb
     for (int s = 0; s < Patch::numSources; ++s)
     {
         juce::String number;
-        if (s >= Patch::instrumentOut)  number = juce::String ((s - Patch::instrumentOut) / 2 + 1) + ((s - Patch::instrumentOut) % 2 == 0 ? "L" : "R");
+        if (s == Patch::clickOut)       number = "CLK";
+        else if (s >= Patch::instrumentOut)  number = juce::String ((s - Patch::instrumentOut) / 2 + 1) + ((s - Patch::instrumentOut) % 2 == 0 ? "L" : "R");
         else if (s == Patch::oscillator) number = "OSC";
         else if (s == Patch::tbLimiterOut) number = "OUT";
         else if (s >= Patch::mainL)     number = s == Patch::mainL ? "L" : "R";
@@ -258,6 +264,7 @@ void PatchBayField::rebuild (int interfaceJacks, int outputJacks)
     const int x4 = x3 + 2 * jackW + 12 + groupGap;
     placeGroup ("Oscillator", sources, P::oscillator, 1, x4, row1Top);
     groups.back().area.setWidth (36 + 3 * 54);
+    placeGroup ("Click", sources, P::clickOut, 1, x4, row1Bottom);
     for (int t = 0; t < oscTypeButtons.size(); ++t)
         oscTypeButtons[t]->setBounds (x4 + 36 + t * 54, row1Top + 20, 50, 22);
     oscFreqKnob.setBounds (x4 + 44, row1Top + 52, 64, 56);
@@ -276,7 +283,7 @@ void PatchBayField::rebuild (int interfaceJacks, int outputJacks)
     placeGroup ("Instrument out (MIDI tracks 1-" + juce::String (Config::numMidiTracks) + ")", sources, P::instrumentOut, 2 * Config::numMidiTracks, pad, row3Top);
 
     // Interface outs beside them, as many as the device has.
-    placeGroup ("Interface out", destinations, P::interfaceOut, outputJacks, pad + 16 * jackW + groupGap, row2Bottom);
+    placeGroup (interfaceOutTitle, destinations, P::interfaceOut, outputJacks, pad + 16 * jackW + groupGap, row2Bottom);
     for (auto* j : destinations)
         j->setVisible (isShown (Kind::destination, j->index));
 
@@ -301,7 +308,7 @@ bool PatchBayField::isPlugged (Kind kind, int index) const
     if (kind == Kind::source)
     {
         for (int d = 0; d < Patch::numDestinations; ++d)
-            if (engine.getPatch (d).test (index))
+            if (engine.hasCable (index, d))
                 return true;
         return false;
     }
@@ -312,7 +319,8 @@ bool PatchBayField::isPlugged (Kind kind, int index) const
                 return true;
         return false;
     }
-    return engine.getPatch (index).any() || engine.getInterfaceInput (index) >= 0;
+    return engine.getPatch (index).any() || engine.getInterfaceInput (index) >= 0
+        || engine.hasCable (Patch::mainL, index) || engine.hasCable (Patch::mainR, index);
 }
 
 void PatchBayField::refresh()
@@ -337,13 +345,25 @@ void PatchBayField::refresh()
             auto name = "Interface out " + juce::String (k + 1);
             if (outNames[k].isNotEmpty() && outNames[k] != juce::String (k + 1))
                 name << " (" << outNames[k] << ")";
-            destinations[Patch::interfaceOut + k]->setTooltip (name + ": anything patched here is added to this output");
+            interfaceOutNames.set (k, name);
         }
         if (auto* parent = getParentComponent())
             parent->resized();
     }
     for (auto* j : interfaceIns)
         j->setEnabled (device != nullptr);
+    bool anyDirect = false;
+    for (int k = 0; k < Patch::numInterfaceOuts; ++k)
+    {
+        const bool direct = engine.isDirectOut (k);
+        anyDirect = anyDirect || (direct && k < numOutputJacks);
+        destinations[Patch::interfaceOut + k]->setTooltip (interfaceOutNames[k]
+            + (direct ? ": carries only what is patched here (the console's main, monitor, aux and sub outs are held off it)"
+                      : ": anything patched here is added to this output"));
+    }
+    for (auto& gr : groups)
+        if (gr.title.startsWith (interfaceOutTitle))
+            gr.title = juce::String (interfaceOutTitle) + (anyDirect ? ": patch only, main mix held off" : "");
     for (int k = 0; k < Config::numMidiTracks; ++k)   // instruments: named after their track, dimmed while it is not in use
         for (int side = 0; side < 2; ++side)
         {
@@ -360,12 +380,11 @@ void PatchBayField::refresh()
         j->plugColour = isPlugged (Kind::interfaceIn, j->index) ? wiringColour : juce::Colours::transparentBlack;
     for (auto* j : destinations)
     {
-        const auto mask = engine.getPatch (j->index);
         j->plugColour = juce::Colours::transparentBlack;
         if (engine.getInterfaceInput (j->index) >= 0)
             j->plugColour = wiringColour;
         for (int s = 0; s < Patch::numSources; ++s)
-            if (mask.test (s)) { j->plugColour = sourceColour (s); break; }
+            if (engine.hasCable (s, j->index)) { j->plugColour = sourceColour (s); break; }
     }
     repaint();
 }
@@ -386,6 +405,15 @@ void PatchBayField::mapInterfaceOneToOne()
 void PatchBayField::resetToDefault()
 {
     engine.resetPatchToDefault();
+    engine.connectMains();
+    selected.reset();
+    changed();
+}
+
+void PatchBayField::recall (const PatchPreset& p)
+{
+    p.recall (engine);
+    engine.switchOnPatchedChannels();
     selected.reset();
     changed();
 }
@@ -393,8 +421,7 @@ void PatchBayField::resetToDefault()
 void PatchBayField::pullCables (Kind kind, int index)
 {
     if (kind == Kind::source)
-        for (int d = 0; d < Patch::numDestinations; ++d)
-            engine.setPatch (d, engine.getPatch (d) & ~PatchMask::bit (index));
+        engine.pullCablesFrom (index);
     else if (kind == Kind::interfaceIn)
         for (int d = 0; d < Patch::numDestinations; ++d)
             if (engine.getInterfaceInput (d) == index)
@@ -434,11 +461,11 @@ void PatchBayField::jackClicked (Kind kind, int index)
     }
 
     if (selected && selected->kind == Kind::source)
-        engine.setPatch (index, engine.getPatch (index) ^ PatchMask::bit (selected->index));
+        engine.toggleCable (selected->index, index);
     else if (selected && selected->kind == Kind::interfaceIn)
         engine.setInterfaceInput (index, engine.getInterfaceInput (index) == selected->index ? -1 : selected->index);
-    else if (engine.getPatch (index).any())
-        engine.setPatch (index, 0);   // patch cables come out first, then the interface input
+    else if (engine.getPatch (index).any() || engine.hasCable (Patch::mainL, index) || engine.hasCable (Patch::mainR, index))
+        engine.pullCablesInto (index);   // patch cables come out first, then the interface input
     else
         engine.setInterfaceInput (index, -1);
 
@@ -456,7 +483,8 @@ void PatchBayField::paint (juce::Graphics& g)
     for (auto& gr : groups)
     {
         g.setColour (juce::Colour (0xffc9cdcf));
-        g.drawText (gr.title, gr.area.withHeight (14), juce::Justification::centredLeft, false);
+        const int titleW = (int) std::ceil (juce::GlyphArrangement::getStringWidth (g.getCurrentFont(), gr.title)) + 4;   // may run past a short row of jacks
+        g.drawText (gr.title, gr.area.withHeight (14).withWidth (juce::jmax (gr.area.getWidth(), titleW)), juce::Justification::centredLeft, false);
         g.setColour (juce::Colour (0xff3a3e41));
         g.fillRect (gr.area.getX(), gr.area.getY() + 15, gr.area.getWidth(), 1);
     }
@@ -500,7 +528,7 @@ void PatchBayField::paintOverChildren (juce::Graphics& g)
     for (int d = 0; d < Patch::numDestinations; ++d)
         if (destinations[d]->isVisible())   // an interface out the current device does not have
             for (int s = 0; s < Patch::numSources; ++s)
-                if (engine.getPatch (d).test (s))
+                if (engine.hasCable (s, d))
                     cables.push_back ({ s, d });
 
     const juce::PathStrokeType shadowStroke (6.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded);
@@ -517,10 +545,18 @@ void PatchBayField::paintOverChildren (juce::Graphics& g)
 }
 
 //==============================================================================
-PatchBayPanel::PatchBayPanel (AudioEngine& e, std::function<void()> changed)
-    : field (e, changed)
+PatchBayPanel::PatchBayPanel (AudioEngine& e, std::function<void()> changed, juce::PropertiesFile* s)
+    : engine (e), settings (s),
+      field (e, [this, changed] { updatePresetButton(); if (changed) changed(); })
 {
     addAndMakeVisible (field);
+
+    if (settings != nullptr)
+        saved = PatchPreset::listFromVar (juce::JSON::parse (settings->getValue ("patchPresets")));
+    presetButton.setTooltip ("Patch presets: recall a whole patch, or save this one");
+    presetButton.onClick = [this] { showPresetMenu(); };
+    addAndMakeVisible (presetButton);
+    updatePresetButton();
 
     help.setText ("Click an output, then as many inputs below it as you like (click the output again or press Escape when done). "
                   "Click an input to pull its cable; right-click an output to pull all of its cables. "
@@ -533,7 +569,7 @@ PatchBayPanel::PatchBayPanel (AudioEngine& e, std::function<void()> changed)
 
     closeButton.onClick = [this] { if (onClose) onClose(); };
     clearButton.onClick = [this] { field.resetToDefault(); };
-    clearButton.setTooltip ("Back to the default patch: every cable and interface wire out, the normals back, "
+    clearButton.setTooltip ("Back to the default patch: every cable and interface wire out but the main outs', the normals back, "
                             "channel strip 1 from interface input 1, 2 from 2, and so on");
     mapButton.onClick = [this] { field.mapInterfaceOneToOne(); };
     mapButton.setTooltip ("Channel strip 1 from interface input 1, channel strip 2 from input 2, and so on");
@@ -545,11 +581,133 @@ PatchBayPanel::PatchBayPanel (AudioEngine& e, std::function<void()> changed)
     setTitle ("Patch bay");
 }
 
+void PatchBayPanel::updatePresetButton()
+{
+    juce::String name = "Custom";
+    for (auto* list : { &PatchPreset::builtIn(), &std::as_const (saved) })
+        for (auto& p : *list)
+            if (name == "Custom" && p.matches (engine))
+                name = p.name;
+    presetButton.setButtonText ("Preset: " + name + juce::String::fromUTF8 (" \xe2\x96\xbe"));
+}
+
+void PatchBayPanel::recall (const PatchPreset& p)
+{
+    const auto preset = p;   // p may be `before`
+    before = PatchPreset::capture (engine);
+    field.recall (preset);
+}
+
+void PatchBayPanel::store()
+{
+    if (settings != nullptr)
+    {
+        settings->setValue ("patchPresets", juce::JSON::toString (PatchPreset::listToVar (saved), true));
+        settings->saveIfNeeded();
+    }
+    updatePresetButton();
+}
+
+void PatchBayPanel::askForName (const juce::String& title, const juce::String& name, std::function<void (const juce::String&)> then)
+{
+    auto* w = new juce::AlertWindow (title, "Name:", juce::MessageBoxIconType::NoIcon, this);
+    w->addTextEditor ("name", name);
+    w->addButton ("OK", 1, juce::KeyPress (juce::KeyPress::returnKey));
+    w->addButton ("Cancel", 0, juce::KeyPress (juce::KeyPress::escapeKey));
+    w->enterModalState (true, juce::ModalCallbackFunction::create ([safe = juce::Component::SafePointer<PatchBayPanel> (this), w, then] (int result)
+    {
+        if (result == 1 && safe != nullptr && w->getTextEditorContents ("name").trim().isNotEmpty())
+            then (w->getTextEditorContents ("name").trim());
+    }), true);
+}
+
+void PatchBayPanel::showPresetMenu()
+{
+    enum { builtInId = 1, savedId = 100, overId = 10000, renameId = 20000, deleteId = 30000, saveAsId = 40000, beforeId };
+
+    juce::PopupMenu menu, over, rename, remove;
+    menu.addSectionHeader ("Built in");
+    auto& builtIn = PatchPreset::builtIn();
+    for (int i = 0; i < (int) builtIn.size(); ++i)
+        menu.addItem (builtInId + i, builtIn[(size_t) i].name, true, builtIn[(size_t) i].matches (engine));
+    if (! saved.empty())
+        menu.addSectionHeader ("Yours");
+    for (int i = 0; i < (int) saved.size(); ++i)
+    {
+        const auto& name = saved[(size_t) i].name;
+        menu.addItem (savedId + i, name, true, saved[(size_t) i].matches (engine));
+        over.addItem (overId + i, name);
+        rename.addItem (renameId + i, name);
+        remove.addItem (deleteId + i, name);
+    }
+    menu.addSeparator();
+    menu.addItem (beforeId, "Back to the patch before", before.has_value());
+    menu.addSeparator();
+    menu.addItem (saveAsId, "Save this patch as...");
+    menu.addSubMenu ("Save this patch over", over, ! saved.empty());
+    menu.addSubMenu ("Rename", rename, ! saved.empty());
+    menu.addSubMenu ("Delete", remove, ! saved.empty());
+
+    menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (presetButton),
+                        [safe = juce::Component::SafePointer<PatchBayPanel> (this)] (int r)
+    {
+        if (safe == nullptr || r == 0)
+            return;
+        auto& self = *safe;
+        const auto keepAs = [&self] (const juce::String& name)
+        {
+            auto p = PatchPreset::capture (self.engine);
+            p.name = name;
+            return p;
+        };
+        const int count = (int) self.saved.size();
+        if (r == beforeId)
+            self.recall (*self.before);
+        else if (r == saveAsId)
+            self.askForName ("Save this patch", PatchPreset::uniqueName (self.saved, "My patch"), [&self, keepAs] (const juce::String& name)
+            {
+                self.saved.push_back (keepAs (PatchPreset::uniqueName (self.saved, name)));
+                self.store();
+            });
+        else if (const int d = r - deleteId; juce::isPositiveAndBelow (d, count))
+        {
+            const auto name = self.saved[(size_t) d].name;
+            juce::AlertWindow::showAsync (juce::MessageBoxOptions().withIconType (juce::MessageBoxIconType::QuestionIcon).withTitle ("Delete patch")
+                                              .withMessage ("Delete \"" + name + "\"? The patch bay stays as it is.")
+                                              .withButton ("Delete").withButton ("Cancel").withAssociatedComponent (safe),
+                                          [safe, name] (int result)
+            {
+                if (result != 1 || safe == nullptr)
+                    return;
+                auto& list = safe->saved;
+                list.erase (std::remove_if (list.begin(), list.end(), [&] (const PatchPreset& p) { return p.name == name; }), list.end());
+                safe->store();
+            });
+        }
+        else if (const int n = r - renameId; juce::isPositiveAndBelow (n, count))
+            self.askForName ("Rename patch", self.saved[(size_t) n].name, [&self, n] (const juce::String& name)
+            {
+                self.saved[(size_t) n].name = PatchPreset::uniqueName (self.saved, name, n);
+                self.store();
+            });
+        else if (const int o = r - overId; juce::isPositiveAndBelow (o, count))
+        {
+            self.saved[(size_t) o] = keepAs (self.saved[(size_t) o].name);
+            self.store();
+        }
+        else if (const int s = r - savedId; juce::isPositiveAndBelow (s, count))
+            self.recall (self.saved[(size_t) s]);
+        else if (const int b = r - builtInId; juce::isPositiveAndBelow (b, (int) PatchPreset::builtIn().size()))
+            self.recall (PatchPreset::builtIn()[(size_t) b]);
+    });
+}
+
 void PatchBayPanel::visibilityChanged()
 {
     if (isVisible())
     {
         field.refresh();
+        updatePresetButton();
         grabKeyboardFocus();
     }
 }
@@ -571,7 +729,8 @@ void PatchBayPanel::resized()
 
     auto r = frame.reduced (inset);
     auto header = r.removeFromTop (headerH);
-    header.removeFromLeft (28);
+    header.removeFromLeft (28 + 98);   // the title
+    presetButton.setBounds (header.removeFromLeft (240).withSizeKeepingCentre (240, 28));
     header.removeFromRight (28);
     closeButton.setBounds (header.removeFromRight (80).withSizeKeepingCentre (80, 28));
     header.removeFromRight (8);

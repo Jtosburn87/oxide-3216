@@ -36,7 +36,7 @@ ClickSettings::ClickSettings (AudioEngine& e)
     auto& t = e.tempo;
     clickOn.setTooltip ("Click on every beat while the tape plays");
     mainSend.setTooltip ("Send the click to the main and monitor outs (it is never recorded or exported). "
-                         "Off: only the aux sends below carry it.");
+                         "Off: only the aux sends above and its patch bay jack carry it.");
     eqIn.setTooltip ("Click EQ in / out");
     level.setFormatter ([] (float db) { return juce::String (juce::roundToInt (db)) + " dB"; });
     level.setEndLabels ("-40", "0");

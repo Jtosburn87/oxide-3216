@@ -62,6 +62,15 @@ namespace
     }
 }
 
+namespace
+{
+    bool isTalkbackJack (int d)
+    {
+        using P = AudioEngine::Patch;
+        return d == P::talkbackIn || d == P::tbLimiterIn || d == P::tbSend;
+    }
+}
+
 namespace Session
 {
     Result write (AudioEngine&, const juce::File& folder, TrackRevisions* written, bool tracks);
@@ -137,6 +146,18 @@ Session::Result Session::write (AudioEngine& e, const juce::File& folder, TrackR
             if (e.getPatch (d).test (s))
                 cables.add (juce::Array<juce::var> { s, d });
     root->setProperty ("patch", cables);
+    // The interface inputs wired into the bay and the direct outs, which belong with the cables. The talkback mic
+    // belongs to the studio, not the song: the app's settings keep it.
+    juce::Array<juce::var> wires, directOuts;
+    for (int d = 0; d < AudioEngine::Patch::numDestinations; ++d)
+        if (! isTalkbackJack (d) && e.getInterfaceInput (d) >= 0)
+            wires.add (juce::Array<juce::var> { e.getInterfaceInput (d), d });
+    for (int k = 0; k < AudioEngine::Patch::numInterfaceOuts; ++k)
+        if (e.isDirectOut (k))
+            directOuts.add (k);
+    root->setProperty ("patchWires", wires);
+    root->setProperty ("directOuts", directOuts);
+    root->setProperty ("mainsPulled", juce::Array<juce::var> { e.isMainPulled (0), e.isMainPulled (1) });
 
     auto* inserts = new juce::DynamicObject();
     forEachChain (e, [&] (InsertChain& c)
@@ -332,6 +353,36 @@ Session::Result Session::load (AudioEngine& e, PluginManager* plugins, const juc
                 if (juce::isPositiveAndBelow (s, AudioEngine::Patch::numSources))
                     e.setPatch (d, e.getPatch (d) | PatchMask::bit (s));
             }
+
+    if (auto* wires = json["patchWires"].getArray())
+    {
+        for (int d = 0; d < AudioEngine::Patch::numDestinations; ++d)
+            if (! isTalkbackJack (d))
+                e.setInterfaceInput (d, -1);
+        for (auto& w : *wires)
+            if (w.size() == 2 && ! isTalkbackJack (w[1]))
+                e.setInterfaceInput (w[1], w[0]);
+    }
+    else
+    {
+        // Sessions from before the wiring was saved keep the one in use, unless the last song was patched straight
+        // to tape: that belongs to that song, so those go back to the channel strips.
+        using P = AudioEngine::Patch;
+        bool straightToTape = true;
+        for (int i = 0; i < Config::numTracks; ++i)
+            straightToTape = straightToTape && e.getInterfaceInput (P::tapeIn + i) == i && e.getInterfaceInput (P::channelIn + i) < 0;
+        for (int i = 0; straightToTape && i < Config::numTracks; ++i)
+        {
+            e.setInterfaceInput (P::tapeIn + i, -1);
+            e.setInterfaceInput (P::channelIn + i, i);
+        }
+    }
+    if (auto* directOuts = json["directOuts"].getArray())   // after the cables: an empty jack can't be direct
+        for (auto& k : *directOuts)
+            e.setDirectOut (k, true);
+    if (auto* pulled = json["mainsPulled"].getArray(); pulled != nullptr && pulled->size() == 2)
+        for (int side = 0; side < 2; ++side)
+            e.setMainPulled (side, pulled->getReference (side));
 
     auto* device = e.getDeviceManager().getCurrentAudioDevice();
     const double deviceRate = device != nullptr ? device->getCurrentSampleRate() : e.tape.getSampleRate();

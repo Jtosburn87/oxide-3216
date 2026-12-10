@@ -34,7 +34,7 @@ MainComponent::MainComponent (AudioEngine& e, PluginManager& pm, SessionControll
                       [this] { auto* d = engine.getDeviceManager().getCurrentAudioDevice(); return d != nullptr ? d->getCurrentSampleRate() : 48000.0; },
                       [this] { if (saveSettings) saveSettings(); } },
       desk (e, &pluginContext),
-      patchBay (e, [this] { if (saveSettings) saveSettings(); })
+      patchBay (e, [this] { if (saveSettings) saveSettings(); }, &s)
 {
     logo = juce::Drawable::createFromImageData (BinaryData::oxide3216logo_svg, (size_t) BinaryData::oxide3216logo_svgSize);
     audioButton.onClick = [this] { openAudioSettings(); };

@@ -277,7 +277,40 @@ to the interface input.
 The Interface in jacks (top left) are your interface's inputs. The thin lines show which one
 feeds each channel strip: click an Interface in jack, then a Channel strip in jack, to change it.
 Click a channel strip jack to unplug it (patch cables come out first). "Interface 1 to 1" feeds
-channel 1 from input 1, channel 2 from input 2, and so on. "Pull all cables" leaves these alone.
+channel 1 from input 1, channel 2 from input 2, and so on. "Pull all cables" goes back to the default
+patch: no cables but the main outs', and the channels fed 1 to 1.
+
+The main outs are cables too, from Main L and R to the interface outs they play on (1 and 2 to start
+with; the same setting as in Audio device). Pull one and the mix is off that output, in this session only;
+plug it into another to move it. A second cable from the same side is an extra feed of the mix, without the solo and the click.
+
+The Click jack (under the oscillator) is the click on its own: patch it to an Interface out to send it to a
+headphone amp, a drummer or another console. Its level and EQ are in Click Setup; turn the Main send off
+there to take it out of the main and monitor outs. It is never in an export or a tape recording unless you
+patch it into a channel or the tape (an export leaves it out even then).
+
+Patch presets: the Preset button beside the title shows which one is in use (Custom: none of them).
+Click it to recall a whole patch:
+  1 to 1            Interface inputs into the input channels, channels to tape, Main L / R out of interface
+                    outputs 1 and 2 (or where you have the main outs), Aux 1-8 out of 3-10, as many as
+                    the interface has. An output with another job in Audio device (monitors, subs...)
+                    keeps it. New sessions start with this patch.
+  Straight To Tape  Interface inputs into the tape tracks with the same numbers, past the input channels.
+                    For use with a real console that does the routing and the mix: Main L / R are
+                    pulled, so nothing plays from Oxide's main outs.
+  External Mix      Interface inputs into the input channels; tape tracks 1-16 straight out of interface
+                    outputs 1-16, to mix on another console.
+  Just Tape         Inputs straight to tape and tape straight out, like a tape machine on its own. Armed
+                    tracks are heard on the interface outputs, not on the return channels.
+External Mix and Just Tape keep the console's own outs (main, monitor, aux and sub, with the click and
+talkback on them) off outputs 1-16: the patch bay then says "patch only, main mix held off" over the
+Interface outs. Pull the cable from an output, or recall another preset, and the console has it back.
+Map the monitor outs above 16 (Audio device) to keep hearing the console.
+Save this patch as... keeps your own patch, for every session; the same menu saves over, renames and
+deletes them, and "Back to the patch before" undoes a recall. Presets leave MIDI instruments where they
+are routed, and the built-in ones leave the talkback jacks alone too.
+Patch presets and console scenes are separate: a scene never changes the patch, and a patch preset never
+moves a fader. The patch in use is saved with the session.
 
 
 PLUGINS (VST3, and Audio Units on a Mac)

@@ -2,6 +2,7 @@
 
 #include <juce_gui_basics/juce_gui_basics.h>
 #include "AudioEngine.h"
+#include "PatchPresets.h"
 #include "Widgets.h"
 
 /** The jack field, laid out like a rack: two pairs of rows, outputs above inputs.
@@ -34,6 +35,9 @@ public:
     /** Pulls every cable and interface wire and maps the channel strips 1 to 1 (AudioEngine::resetPatchToDefault). */
     void resetToDefault();
 
+    /** Recalls a patch preset and switches on any interface channels it needs. */
+    void recall (const PatchPreset&);
+
     static juce::Colour sourceColour (int source);
     static constexpr int maxInterfaceJacks = 32;
 
@@ -48,7 +52,7 @@ private:
     juce::OwnedArray<Jack> sources, destinations, interfaceIns;
     std::optional<Selection> selected;
     int numInterfaceJacks = -1, numOutputJacks = -1;
-    juce::StringArray interfaceNames, outputNames;
+    juce::StringArray interfaceNames, outputNames, interfaceOutNames;
 
     struct Group { juce::String title; juce::Rectangle<int> area; };
     std::vector<Group> groups;
@@ -68,11 +72,13 @@ private:
     juce::Point<float> holeCentre (const Jack&) const;
 };
 
-/** Pop-up panel over the console holding the patch bay. The field scales down to fit the panel. */
+/** Pop-up panel over the console holding the patch bay. The field scales down to fit the panel.
+    The button beside the title names the patch in use and opens the presets: the built-in ones and your own,
+    which are kept in the app's settings (not the session), so every song can use them. */
 class PatchBayPanel : public juce::Component
 {
 public:
-    PatchBayPanel (AudioEngine&, std::function<void()> onChanged);
+    PatchBayPanel (AudioEngine&, std::function<void()> onChanged, juce::PropertiesFile* settings = nullptr);
 
     void paint (juce::Graphics&) override;
     void resized() override;
@@ -83,7 +89,19 @@ public:
     std::function<void()> onClose;
 
 private:
+    AudioEngine& engine;
+    juce::PropertiesFile* settings;
+    std::vector<PatchPreset> saved;
+    std::optional<PatchPreset> before;   // the patch the last recall replaced
+
     PatchBayField field;
+    juce::TextButton presetButton;
+    void updatePresetButton();
+    void showPresetMenu();
+    void recall (const PatchPreset&);
+    void store();
+    void askForName (const juce::String& title, const juce::String& name, std::function<void (const juce::String&)> then);
+
     juce::TextButton closeButton { "Close" }, clearButton { "Pull all cables" }, mapButton { "Interface 1 to 1" };
     juce::Label help;
     juce::Rectangle<int> frame;

@@ -1,4 +1,5 @@
 #include "SessionController.h"
+#include "PatchPresets.h"
 #include "PluginManager.h"
 #include "ExportDialogs.h"
 
@@ -66,7 +67,13 @@ std::uint64_t SessionController::fingerprint() const
     h = mix (h, (std::uint64_t) engine.ara.getRevision());
     h = mix (h, (std::uint64_t) engine.tempo.getMapRevision());
     for (int d = 0; d < AudioEngine::Patch::numDestinations; ++d)
+    {
         h = mix (h, engine.getPatch (d).hash());
+        h = mix (h, (std::uint64_t) (engine.getInterfaceInput (d) + 1));
+    }
+    h = mix (h, (std::uint64_t) (engine.isMainPulled (0) ? 1 : 0) + (engine.isMainPulled (1) ? 2 : 0));
+    for (int k = 0; k < AudioEngine::Patch::numInterfaceOuts; ++k)
+        h = mix (h, (std::uint64_t) (engine.isDirectOut (k) ? 1 : 0));
     for (auto* s : engine.inputStrips)  h = mix (h, s->name);
     for (auto* s : engine.returnStrips) h = mix (h, s->name);
     for (auto* s : engine.inputStrips)  h = mix (h, (std::uint64_t) s->scribbleColour);
@@ -223,7 +230,10 @@ void SessionController::startNew (const juce::File& target, const juce::String& 
     tapeFiles.setFolder ({});
 
     Session::reset (engine);
-    engine.resetPatchToDefault();   // a new session starts from the default patch, interface wiring included
+    engine.resetPatchToDefault();   // a new session starts patched 1 to 1, interface wiring included...
+    auto oneToOne = PatchPreset::builtIn().front();
+    oneToOne.mains = { PatchPreset::mainsStay, PatchPreset::mainsStay };   // ...with the main outs as Audio device has them
+    oneToOne.recall (engine);
     engine.projectName = name;
     engine.tape.markFilesInStep();
 
